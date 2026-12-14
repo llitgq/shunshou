@@ -18,7 +18,7 @@
 
 ## 下载安装
 
-从 [Releases](https://github.com/llitgq/shunshou/releases/latest) 下载最新的 `顺手-x.x.x.dmg`，要求 **macOS 15 及以上**。
+从 [Releases](https://github.com/llitgq/shunshou/releases/latest) 下载最新的 dmg 安装包（如 `Shunshou-0.8.0.dmg`），要求 **macOS 15 及以上**。
 
 1. 打开 dmg，把「顺手」拖进 Applications 文件夹
 2. 首次打开若提示「无法验证开发者」（未签名应用的标准拦截，只需一次）：系统设置 → 隐私与安全性 → 拉到最下面 → 点「仍要打开」
