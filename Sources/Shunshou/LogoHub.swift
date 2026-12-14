@@ -32,7 +32,8 @@ final class LogoHub {
     }
 
     /// fr 为 AX/CG 坐标（主屏左上原点）；NSWindow.setFrame 是 AppKit 坐标（左下原点），y 须翻转。
-    /// 图标贴停靠侧屏缘、顶边对齐窗口顶边（把手的顶端）。局限：多屏纵向排列时 y 翻算未做逐屏修正。
+    /// 图标贴停靠侧屏缘、顶边对齐窗口顶边（把手的顶端）。main.minY+main.maxY 即主屏 AppKit 高度，
+    /// CG→AppKit 全局 y 翻转本就该用主屏高（CG 全局原点=主屏左上），纵向多屏同样成立。
     func show(_ key: CGWindowID, icon: NSImage?, side: DockSide, winFrameCG fr: CGRect, screen: CGRect) {
         let panel = panels[key] ?? makePanel()
         panels[key] = panel

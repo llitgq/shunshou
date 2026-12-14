@@ -96,6 +96,11 @@ final class Engine: ObservableObject {
         NSRunningApplication(processIdentifier: pid)?.activate(options: [])
     }
 
+    /// 黑名单键：bundleId 优先（APP 改名/换语言不失效），取不到退回 app 名
+    nonisolated static func blackKey(pid: Int32, app: String) -> String {
+        NSRunningApplication(processIdentifier: pid)?.bundleIdentifier ?? "name:\(app)"
+    }
+
     /// 屏幕上可见、非最小化的常规 app 窗口
     nonisolated static func visibleWindows() -> [VisibleWin] {
         let screenBounds = NSScreen.screens.map { $0.frame }.reduce(CGRect.null) { $0.union($1) }
@@ -239,6 +244,12 @@ final class Engine: ObservableObject {
     func dock(_ v: VisibleWin, side: DockSide) {
         let key = v.cgId
         guard !docked.contains(where: { $0.id == key }) else { return }
+        // 黑名单 APP：贴边也不收纳（新收纳唯一入口，一处挡全）
+        if cfg.isDockBlacklisted(Engine.blackKey(pid: v.pid, app: v.app)) {
+            NSLog("[shunshou] %@ 在收纳黑名单，贴边不收纳", v.app)
+            return
+        }
+        SupportNudge.track()   // 支持提醒活跃度打点（真实贴边吸附一个窗）
         let screen = screenContaining(v.frame)
         let target = CGPoint(x: outX(for: side, frame: v.frame, screen: screen), y: v.frame.origin.y)
         docked.append(DockedEntry(id: key, win: v.win, app: v.app, pid: v.pid, side: side, state: .animating))
@@ -414,16 +425,31 @@ final class Engine: ObservableObject {
     struct Snapshot {
         var enabled: Bool        // 总开关
         var docking: Bool        // 窗口吸附组件开关
+        var screenshot: Bool     // 截图标注组件开关
+        var ocr: Bool            // 截图提字组件开关
+        var translate: Bool      // 截屏翻译组件开关
+        var clipboard: Bool      // 剪贴板历史组件开关
+        var voice: Bool          // 语音输入组件开关
         var docked: [DockedEntry]
+        var blacklist: [DockBlacklistEntry]   // 贴边收纳黑名单（面板展示/恢复用）
         var authorized: Bool
     }
 
     func panelSnapshot() -> Snapshot {
         Snapshot(enabled: cfg.cfg.enabled, docking: cfg.dockingOn,
-                 docked: docked, authorized: authorized)
+                 screenshot: cfg.screenshotOn, ocr: cfg.ocrOn,
+                 translate: cfg.translateOn,
+                 clipboard: cfg.clipboardOn,
+                 voice: cfg.voiceOn,
+                 docked: docked, blacklist: cfg.dockingBlacklist, authorized: authorized)
     }
 
-    func toggleMaster() { cfg.toggleMaster(); cfgVersion += 1 }
+    func toggleMaster() { cfg.toggleMaster(); cfgVersion += 1; ScreenshotManager.shared.refresh(); OcrManager.shared.refresh(); ClipboardManager.shared.refresh(); VoiceEngine.shared.refresh(); LauncherManager.shared.refresh() }
     func toggleDocking() { cfg.toggleDocking(); cfgVersion += 1 }
+    func toggleScreenshot() { cfg.toggleScreenshot(); cfgVersion += 1; ScreenshotManager.shared.refresh() }
+    func toggleOcr() { cfg.toggleOcr(); cfgVersion += 1; OcrManager.shared.refresh() }
+    func toggleTranslateLine() { cfg.toggleTranslateLine(); cfgVersion += 1; OcrManager.shared.refresh() }
+    func toggleClipboardLine() { cfg.toggleClipboardLine(); cfgVersion += 1; ClipboardManager.shared.refresh() }
+    func toggleVoiceLine() { cfg.toggleVoiceLine(); cfgVersion += 1; VoiceEngine.shared.refresh() }
     func refreshAuth() { authorized = AXIsProcessTrusted() }
 }

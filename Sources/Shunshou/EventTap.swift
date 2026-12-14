@@ -51,3 +51,49 @@ final class DragTap {
         port = nil; source = nil
     }
 }
+
+// 滚轮检测：长截图「手动滚」用（listenOnly 只读，仿 DragTap）。
+// 坑1实测定案：listenOnly tap 收不到 CGEventPost 合成事件——
+// 所以自动滚的注入不会误触发手动静止计时（特性不是 bug）。
+final class ScrollTap {
+    private var port: CFMachPort?
+    private var source: CFRunLoopSource?
+    private let onScroll: () -> Void
+
+    init(onScroll: @escaping () -> Void) {
+        self.onScroll = onScroll
+    }
+
+    func start() {
+        guard port == nil else { return }
+        var mask = (1 << CGEventType.scrollWheel.rawValue)
+        mask |= (1 << CGEventType.tapDisabledByTimeout.rawValue)
+        let callback: CGEventTapCallBack = { _, type, event, info in
+            let tap = Unmanaged<ScrollTap>.fromOpaque(info!).takeUnretainedValue()
+            if type == .scrollWheel { tap.onScroll() }
+            if type == .tapDisabledByTimeout, let port = tap.port {
+                CGEvent.tapEnable(tap: port, enable: true)
+            }
+            return Unmanaged.passUnretained(event)
+        }
+        guard let p = CGEvent.tapCreate(tap: .cgSessionEventTap,
+                                        place: .headInsertEventTap,
+                                        options: .listenOnly,
+                                        eventsOfInterest: CGEventMask(mask),
+                                        callback: callback,
+                                        userInfo: Unmanaged.passUnretained(self).toOpaque()) else {
+            NSLog("[shunshou] 滚轮 tap 创建失败（检查辅助功能权限）")
+            return
+        }
+        port = p
+        source = CFMachPortCreateRunLoopSource(kCFAllocatorDefault, p, 0)
+        CFRunLoopAddSource(CFRunLoopGetMain(), source, .commonModes)
+        CGEvent.tapEnable(tap: p, enable: true)
+    }
+
+    func stop() {
+        if let p = port { CFMachPortInvalidate(p) }
+        if let s = source { CFRunLoopRemoveSource(CFRunLoopGetMain(), s, .commonModes) }
+        port = nil; source = nil
+    }
+}
