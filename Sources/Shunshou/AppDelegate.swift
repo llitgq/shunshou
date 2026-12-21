@@ -21,6 +21,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         // bench 裸二进制同名会被单实例保护误杀（2026-12-21 实锤 pid 撞车 exit(0)）。
         // bench 不挂任何 UI/热键，与常驻实例互不影响；输出 [es-bench] 后 exit(0)。
         if EverySearchManager.handleDebugLaunchArgs() { return }
+        if EverySearchManager.handleWatchAcceptance() { return }
 
         // 单实例保护：已有自己在跑的实例直接退出（否则双开=状态栏双 logo，
         // 点击命中哪个全看系统心情——2026-11-15 用户实测两 logo 根因）
@@ -69,8 +70,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         LauncherManager.shared.refresh()
         // 语音输入：注册 ⌥V 热键（模型懒加载，首次触发才读盘；不含权限依赖）
         VoiceEngine.shared.start()
-        // EverySearch：注册 ⌥F 热键（索引懒加载，首次唤出才建；不含权限依赖）
+        // EverySearch：注册 ⌥F 热键 + 启动后台从磁盘恢复索引快照（M2：重启免重扫；
+        // 快照缺失保持懒加载语义，首唤才全量建；不含权限依赖）
         EverySearchManager.shared.refresh()
+        EverySearchManager.shared.startup()
         // 长截图自测入口（仅 --scrolltest 启动参数时生效）
         ScrollShotManager.handleDebugLaunchArgs()
 
@@ -98,6 +101,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
         // 首次启动引导窗（欢迎 + 三项权限授权页；只弹一次，延迟等开场就稳）
         WelcomeWindowController.shared.showIfFirst(delay: 1.2)
+    }
+
+    /// 退出前同步写盘 EverySearch 索引（带最新 FSEvents 位置；~0.6s 在退出预算内）
+    func applicationWillTerminate(_ notification: Notification) {
+        EverySearchManager.shared.flushOnQuit()
     }
 
     /// 状态栏 logo 锚点（AppKit 全局坐标 + 所在屏）：提字浮窗靠它挂在 logo 正下方

@@ -5,8 +5,8 @@
 set -e
 cd "$(dirname "$0")/.."
 
-VERSION="0.8.0"
-BUILD="25"
+VERSION="0.8.1"
+BUILD="26"
 BUNDLE_ID="com.llitgq.shunshou"
 EXTRA="dot"   # 黑金底+右上角绿点（2026-11-15 用户拍板定稿，防下次打包忘带参数丢绿点）
 DO_DMG=0
@@ -67,10 +67,12 @@ PLIST
 # zh 资源夹占位（本地化框架需要时再补）
 mkdir -p "$APP/Contents/Resources/zh_CN.lproj"
 
-# ad-hoc 签名（免费无需账号）：bundle 有完整签名结构，Sequoia/Tahoe 上
-# 大幅降低"已损坏"误判；真实下载仍走"仍要打开"，但不至于被判 damaged
-echo "── ④ 签名（ad-hoc）──"
-codesign --force --deep --sign - "$APP" 2>&1 | grep -v "^$" || true
+# 正式签名（Apple Development，2026-12-20 用户拍板换掉 ad-hoc）：签名身份稳定，
+# TCC 授权（辅助功能/屏幕录制/麦克风）跨版本保留，不再每次重打包都要求重新授权。
+# 要求 bundle ID 不变 + 每次都用同一张证书签；证书过期后从 Apple 刷新（Team ID 不变，授权仍保留）。
+echo "── ④ 签名（Apple Development）──"
+IDENTITY="Apple Development: llitq@foxmail.com (ULS84R6JHW)"
+codesign --force --deep --sign "$IDENTITY" "$APP" 2>&1 | grep -v "^$" || true
 codesign --verify --deep "$APP" && echo "签名校验通过"
 
 echo "── ④ 验证 ──"
@@ -78,25 +80,8 @@ plutil -lint "$APP/Contents/Info.plist"
 ls "$APP/Contents/MacOS" "$APP/Contents/Resources"
 
 if [[ $DO_DMG == 1 ]]; then
-  echo "── ⑤ 打 DMG ──"
-  rm -rf dist/dmg-src
-  mkdir -p dist/dmg-src
-  # 首次打开说明（未签名 app 的 Gatekeeper 绕行指引）——电脑小白不看长文：
-  # 文件名即说明（dmg 里扫一眼文件名就知道被拦时想起谁），内容三行只留图形界面路径
-  cat > "dist/dmg-src/⚠️双击被拦看这个.txt" << 'EOF'
-双击「顺手」如果提示"无法打开，因为无法验证开发者"，这样做（只需要一次）：
-
-1. 打开「系统设置」，搜索「隐私与安全性」
-2. 拉到最下面
-3. 点「仍要打开」，输入开机密码
-
-以后就能正常双击打开了。
-EOF
-  cp -R "$APP" dist/dmg-src/
-  ln -sf /Applications dist/dmg-src/Applications
-  hdiutil create -volname "顺手" -srcfolder dist/dmg-src -ov -format UDZO \
-    -o "dist/顺手-${VERSION}.dmg" 2>&1 | tail -2
-  rm -rf dist/dmg-src   # 中间料用完即清（2026-11-15 用户问"怎么装了好几个"——不留重复 app 实体）
+  echo "── ⑤ 打 DMG（背景指引图+图标定位，见 make-dmg.sh）──"
+  zsh scripts/make-dmg.sh "dist/顺手-${VERSION}.dmg"
   ls -la dist/*.dmg
 fi
 

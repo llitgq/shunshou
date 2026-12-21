@@ -59,6 +59,7 @@ enum ESSearchEngine {
         var total = 0
         let cs = parsed.caseSensitive
         for i in 0..<s.count {
+            if s.entries[i].isDead { continue }   // M2 空洞法：dead 条目（blob 段仍在）不得命中
             if evaluate(compiled, i, s, sets, cs) {
                 total += 1
                 if hits.count < limit {
@@ -147,7 +148,8 @@ enum ESSearchEngine {
                     guard let p = memmem(hbase + start, hb.count - start, nbase, nb.count) else { break }
                     // p 本身是绝对指针，差值即 blob 内绝对位置；再加 start 会双重计数
                     let pos = UnsafeRawPointer(p) - UnsafeRawPointer(hbase)
-                    hits.insert(Int32(entryAt(pos, s.lowerOffsets, n)))
+                    let entry = Int32(entryAt(pos, s.lowerOffsets, n))
+                    if !s.entries[Int(entry)].isDead { hits.insert(entry) }
                     start = pos + 1
                 }
             }
@@ -170,6 +172,7 @@ enum ESSearchEngine {
                     // 同 blobContains：差值即绝对位置
                     let pos = UnsafeRawPointer(p) - UnsafeRawPointer(hbase)
                     let i = entryAt(pos, s.lowerOffsets, n)
+                    guard !s.entries[i].isDead else { start = pos + 1; continue }   // dead 段跳过
                     if matchStart {
                         if Int(s.lowerOffsets[i]) == pos { hits.insert(Int32(i)) }
                     } else {
@@ -206,6 +209,12 @@ enum ESSearchEngine {
             let v = s.entries[i].size
             if let lo = sz.min, v < lo { return false }
             if let hi = sz.max, v > hi { return false }
+            return true
+
+        case .date(let d):
+            let t = s.entries[i].mtime
+            if let lo = d.min, t < lo { return false }
+            if let hi = d.max, t >= hi { return false }   // max 不含（对齐 parser 端点口径）
             return true
 
         case .pathMatch(let slot):

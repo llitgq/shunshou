@@ -18,7 +18,7 @@
 
 ## 下载安装
 
-从 [Releases](https://github.com/llitgq/shunshou/releases/latest) 下载最新的 dmg 安装包（如 `Shunshou-0.8.0.dmg`），要求 **macOS 15 及以上**。
+从 [Releases](https://github.com/llitgq/shunshou/releases/latest) 下载最新的 dmg 安装包（如 `Shunshou-0.8.1.dmg`），要求 **macOS 15 及以上**。
 
 1. 打开 dmg，把「顺手」拖进 Applications 文件夹
 2. 首次打开若提示「无法验证开发者」（未签名应用的标准拦截，只需一次）：系统设置 → 隐私与安全性 → 拉到最下面 → 点「仍要打开」
@@ -43,6 +43,7 @@
 | 🚀 快捷启动 | 热键直达指定 app，支持连按两下与多目标冲突选择 |
 | 🗜️ 图片工具 | 本地压缩 png/jpg/webp/heic/gif + 五种格式互转，批量处理 |
 | 📁 查找大文件 | treemap 方块图 + 树形列表 + Top 100 排行，空间去哪儿了一目了然 |
+| 🔎 即时文件搜索 | ⌥F 呼出秒搜浮窗（对标 Windows [Everything](https://www.voidtools.com/) 的文件名即时搜索）：索引常驻、输入即搜（72 万文件毫秒级命中）；文件系统实时增量更新（新建/改名/删除秒级生效）、重启免重扫秒恢复；语法：空格 AND · `ext:png;jpg` · `size:>100mb` · `dm:today` / `dm:2026-01-01..2026-06-30` · `*通配*` · `!排除` · `a|b` · `/路径` 过滤；排序可切名称/大小/修改时间 |
 
 ## 设计理念
 

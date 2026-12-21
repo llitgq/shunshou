@@ -61,6 +61,131 @@ final class ESIndexStore: @unchecked Sendable {
         lock.unlock()
     }
 
+    /// 从持久化快照恢复安装：blob/offsets 直接用磁盘版（跳过 72 万次 lowercased + 拼接，
+    /// 这是「重启 ≤1s 就绪」的关键路径；格式见 ESIndexPersistence）
+    func installRestored(entries: [ESIndexEntry], lowerNames: [String], lowerBlob: [UInt8],
+                         lowerOffsets: [Int32], childrenByParent: [Int32: [Int32]], rootPath: String) {
+        lock.lock()
+        self.entries = entries
+        self.lowerNames = lowerNames
+        self.lowerBlob = lowerBlob
+        self.lowerOffsets = lowerOffsets
+        self.childrenByParent = childrenByParent
+        self.rootPath = rootPath
+        builtAt = Date()
+        lock.unlock()
+    }
+
+    // ── M2 增量更新（空洞法）：数组永不移动，删除=dead 标记，新增=append ──
+    /// 防抖批合并后一次锁内原子应用。deadIds=待删子树全体下标（watcher 先收集）；
+    /// appended=新条目（parent 指向现有条目）；updates=同名文件的 size/mtime/flags 原地改。
+    /// dead 比例阈值（膨胀控制）由 watcher 侧判断，超限时走全量重建压实。
+    func applyIncremental(deadIds: Set<Int32>, appended: [ESIndexEntry],
+                          updates: [(id: Int32, size: UInt64, mtime: TimeInterval, flags: UInt8)]) {
+        lock.lock(); defer { lock.unlock() }
+
+        // ① 原地改（同名文件元数据变化 / dead 打标记）——首次写入触发 CoW 拷贝，整批只一次
+        for u in updates {
+            if Int(u.id) < entries.count {
+                entries[Int(u.id)].size = u.size
+                entries[Int(u.id)].mtime = u.mtime
+                entries[Int(u.id)].flags = u.flags
+            }
+        }
+        for id in deadIds {
+            if Int(id) < entries.count { entries[Int(id)].flags |= 4 }
+        }
+
+        // ② dead 从父 children 链摘除（子孙各自摘各自的父）
+        for id in deadIds {
+            let pa = entries[Int(id)].parent
+            if pa >= 0, var sib = childrenByParent[pa] {
+                sib.removeAll { $0 == id }
+                childrenByParent[pa] = sib
+            }
+            childrenByParent[id] = nil
+        }
+
+        // ③ appended：blob 尾部追加 + 数组 append + children 挂接
+        for e in appended {
+            let lower = e.name.lowercased()
+            lowerOffsets.append(Int32(lowerBlob.count))
+            lowerBlob.append(contentsOf: lower.utf8)
+            lowerBlob.append(0)
+            lowerNames.append(lower)
+            let id = Int32(entries.count)
+            entries.append(e)
+            let pa = e.parent
+            if pa >= 0 { childrenByParent[pa, default: []].append(id) }
+        }
+    }
+
+    /// 绝对路径 → 条目 id（root=0）。段匹配用原始名精确比对（FSEvents 给的是真实大小写）；
+    /// 路径不在索引范围内 / 不存在 → nil。O(深度)，每层在 children 里线性查，防抖批外调用无锁争用压力。
+    func entryID(atPath abs: String) -> Int32? {
+        lock.lock(); defer { lock.unlock() }
+        let root = rootPath.isEmpty ? NSHomeDirectory() : rootPath
+        guard abs == root || abs.hasPrefix(root + "/") else { return nil }
+        var cur: Int32 = 0
+        let rel = abs == root ? "" : String(abs.dropFirst(root.count + 1))
+        guard !rel.isEmpty else { return 0 }
+        for seg in rel.split(separator: "/") {
+            guard let kids = childrenByParent[cur] else { return nil }
+            var next: Int32?
+            for c in kids where entries[Int(c)].name == seg { next = c; break }
+            guard let n = next else { return nil }
+            cur = n
+        }
+        return cur
+    }
+
+    /// 子树全体下标（含自身）——dead 子树收集用。锁内快照式遍历。
+    func descendants(of id: Int32) -> Set<Int32> {
+        lock.lock(); defer { lock.unlock() }
+        var result: Set<Int32> = [id]
+        var stack = [id]
+        while let cur = stack.popLast() {
+            for c in childrenByParent[cur] ?? [] where !result.contains(c) {
+                result.insert(c)
+                stack.append(c)
+            }
+        }
+        return result
+    }
+
+    /// dead 统计（膨胀控制阈值判断用）
+    var deadCount: Int {
+        lock.lock(); defer { lock.unlock() }
+        var n = 0
+        for e in entries where e.isDead { n += 1 }
+        return n
+    }
+
+    // ── M2 watcher 读接口（diff 用；逐条取锁，批外调用无争用压力）──
+    func childrenIDs(of id: Int32) -> [Int32] {
+        lock.lock(); defer { lock.unlock() }
+        return childrenByParent[id] ?? []
+    }
+
+    func isDead(_ id: Int32) -> Bool {
+        lock.lock(); defer { lock.unlock() }
+        return Int(id) < entries.count && entries[Int(id)].isDead
+    }
+
+    func entryName(_ id: Int32) -> String {
+        lock.lock(); defer { lock.unlock() }
+        return Int(id) < entries.count ? entries[Int(id)].name : ""
+    }
+
+    struct EntryInfo { let name: String; let size: UInt64; let mtime: TimeInterval; let flags: UInt8 }
+
+    func entryInfo(_ id: Int32) -> EntryInfo? {
+        lock.lock(); defer { lock.unlock() }
+        guard Int(id) < entries.count else { return nil }
+        let e = entries[Int(id)]
+        return EntryInfo(name: e.name, size: e.size, mtime: e.mtime, flags: e.flags)
+    }
+
     /// 目录部分路径（结果显示用：沿 parent 链向上，不含文件名自身）。
     /// 只对 ≤500 条结果调用，逐条爬链无性能压力。
     func dirPath(_ i: Int, in s: Snapshot) -> String {

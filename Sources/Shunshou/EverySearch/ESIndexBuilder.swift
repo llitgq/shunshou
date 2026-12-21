@@ -199,8 +199,12 @@ final class ESIndexBuilder: @unchecked Sendable {
         var appended = 0
         // 先文件（无 id 依赖），后目录（分配 id、children 挂接、入队）——顺序只影响数组序，不影响正确性
         for (name, size, mtime, flags) in localEntries {
-            entries.append(ESIndexEntry(name: name, parent: dirID, size: size, mtime: mtime, flags: flags))
+            let id = base + Int32(appended)
             appended += 1
+            entries.append(ESIndexEntry(name: name, parent: dirID, size: size, mtime: mtime, flags: flags))
+            // 文件也必须挂 children：路径词 BFS 靠它传播后代（M1 只挂目录导致 /dir 查询漏全部文件，
+            // 2026-12-21 持久化对账 children 93244 vs 724362 暴露）
+            children[dirID, default: []].append(id)
         }
         for (name, cp) in localDirTasks {
             let id = base + Int32(appended)

@@ -8,10 +8,11 @@ struct ESIndexEntry {
     var parent: Int32         // 父条目下标；-1=根
     var size: UInt64          // 文件自身大小；目录恒 0（不做 du 聚合）
     var mtime: TimeInterval
-    var flags: UInt8          // bit0 isDir / bit1 isSymlink
+    var flags: UInt8          // bit0 isDir / bit1 isSymlink / bit2 dead（M2 空洞法删除标记，数组永不移动）
 
     var isDir: Bool { flags & 1 != 0 }
     var isSymlink: Bool { flags & 2 != 0 }
+    var isDead: Bool { flags & 4 != 0 }
     var kind: FileKind { FileKind.of(name: name, isDir: isDir, isSymlink: isSymlink, fileSize: size) }
 
     /// 小写扩展名（热路径：NSString.pathExtension 每条分配太贵，手找最后一个 '.'）

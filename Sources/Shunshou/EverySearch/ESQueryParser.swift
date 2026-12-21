@@ -13,6 +13,7 @@ indirect enum ESQueryNode {
     case wildcard(WildcardNode)
     case exts(Set<String>)
     case size(SizeNode)
+    case date(DateNode)
     case pathMatch(slot: Int)     // 指向 ESSearchEngine 预计算的后代集合
     case setHit(slot: Int)        // 指向 blob memmem 预命中集合（term/fast wildcard 编译产物）
     case and([ESQueryNode])
@@ -32,6 +33,12 @@ struct WildcardNode {
 struct SizeNode {
     let min: UInt64?
     let max: UInt64?
+}
+
+/// dm: 日期区间（mtime 语义，秒级，nil=开放）
+struct DateNode {
+    let min: TimeInterval?
+    let max: TimeInterval?
 }
 
 /// 通配 fast 特例：O(n) 原地 has* 操作，覆盖 *.ext / 词* / *词* 三大常见形态；
@@ -104,6 +111,8 @@ enum ESQueryParser {
             node = set.isEmpty ? nil : .exts(set)
         } else if lowerT.hasPrefix("size:") {
             node = parseSize(String(t.dropFirst(5)))
+        } else if lowerT.hasPrefix("dm:") {
+            node = parseDate(String(t.dropFirst(3)))
         } else if t.contains("/") {
             // 路径词：分段（每段独立传播后代），or 组合
             let segs = t.split(separator: "/").map { $0.lowercased() }.filter { !$0.isEmpty }
@@ -177,6 +186,65 @@ enum ESQueryParser {
         }
         guard let v = value(s) else { return nil }
         return .size(SizeNode(min: v, max: v))
+    }
+
+    /// dm: 日期函数（mtime 语义；区间 min 含 max 不含）
+    /// today/yesterday/thisweek/thismonth/thisyear · Ndays（含今天共 N 天）
+    /// · yyyy-MM-dd（当天）· >d / <d · d1..d2（缺边=开放）
+    private static func parseDate(_ raw: String) -> ESQueryNode? {
+        func dayStart(_ str: String) -> Date? {
+            let p = str.split(separator: "-").map(String.init)
+            guard p.count == 3, let y = Int(p[0]), let m = Int(p[1]), let d = Int(p[2]),
+                  (1...9999).contains(y), (1...12).contains(m), (1...31).contains(d) else { return nil }
+            var c = DateComponents(); c.year = y; c.month = m; c.day = d
+            return Calendar.current.date(from: c)
+        }
+        let s = raw.trimmingCharacters(in: .whitespaces).lowercased()
+        guard !s.isEmpty else { return nil }
+        let cal = Calendar.current
+        let today = cal.startOfDay(for: Date())
+        func interval(_ d: Date, _ comp: Calendar.Component) -> Date? {
+            cal.dateInterval(of: comp, for: d)?.start
+        }
+
+        if s.contains("..") {
+            let parts = s.split(separator: "..", omittingEmptySubsequences: false).map(String.init)
+            guard parts.count == 2 else { return nil }
+            let lo = parts[0].isEmpty ? nil : dayStart(parts[0])
+            let hi = parts[1].isEmpty ? nil : dayStart(parts[1])
+            if lo == nil && hi == nil { return nil }
+            return .date(DateNode(min: lo?.timeIntervalSince1970,
+                                  max: hi.flatMap { cal.date(byAdding: .day, value: 1, to: $0) }?.timeIntervalSince1970))
+        }
+        if s.hasPrefix(">"), let d = dayStart(String(s.dropFirst(1))) {
+            return .date(DateNode(min: d.timeIntervalSince1970, max: nil))
+        }
+        if s.hasPrefix("<"), let d = dayStart(String(s.dropFirst(1))) {
+            return .date(DateNode(min: nil, max: d.timeIntervalSince1970))
+        }
+        switch s {
+        case "today":
+            return .date(DateNode(min: today.timeIntervalSince1970, max: nil))
+        case "yesterday":
+            let y = cal.date(byAdding: .day, value: -1, to: today)
+            return .date(DateNode(min: y?.timeIntervalSince1970, max: today.timeIntervalSince1970))
+        case "thisweek":
+            return .date(DateNode(min: interval(today, .weekOfYear)?.timeIntervalSince1970, max: nil))
+        case "thismonth":
+            return .date(DateNode(min: interval(today, .month)?.timeIntervalSince1970, max: nil))
+        case "thisyear":
+            return .date(DateNode(min: interval(today, .year)?.timeIntervalSince1970, max: nil))
+        default: break
+        }
+        if s.hasSuffix("days"), let n = Int(s.dropLast(4)), n >= 1 {
+            let start = cal.date(byAdding: .day, value: -(n - 1), to: today)
+            return .date(DateNode(min: start?.timeIntervalSince1970, max: nil))
+        }
+        if let d = dayStart(s) {
+            let next = cal.date(byAdding: .day, value: 1, to: d)
+            return .date(DateNode(min: d.timeIntervalSince1970, max: next?.timeIntervalSince1970))
+        }
+        return nil
     }
 
     /// 通用整名通配（双指针回溯，经典算法）。调用方保证 p/s 同域（全 lower 或全原文）。

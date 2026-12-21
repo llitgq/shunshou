@@ -107,6 +107,7 @@ struct EverySearchView: View {
             sel = 0
             mgr.setQuery(query)
         }
+        .onChange(of: mgr.sortKey) { _ in sel = 0 }
         .background(shortcuts)
     }
 
@@ -236,9 +237,21 @@ struct EverySearchView: View {
                 Text("\(mgr.totalHits) 条 · \(mgr.elapsedText)")
                     .font(.system(size: 11)).foregroundStyle(.white.opacity(0.4))
             }
-            Text("已索引 \(mgr.indexedCount) 个文件")
+            Text("索引 \(mgr.indexedCount)\(mgr.indexSourceText.isEmpty ? "" : " · " + mgr.indexSourceText)")
                 .font(.system(size: 11)).foregroundStyle(.white.opacity(0.3))
+                .lineLimit(1)
             Spacer()
+            // 排序（M2）：名称=本地化标准序 · 大小/修改时间=降序
+            Menu {
+                Button("按名称") { mgr.setSort(.name) }
+                Button("按大小（大在前）") { mgr.setSort(.size) }
+                Button("按修改时间（新在前）") { mgr.setSort(.mtime) }
+            } label: {
+                Text(sortLabel)
+                    .font(.system(size: 11)).foregroundStyle(.white.opacity(0.45))
+            }
+            .menuStyle(.borderlessButton)
+            .frame(width: 86)
             Menu {
                 Button("我的用户文件夹") { mgr.setScope(disk: false) }
                 Button("整个磁盘") { mgr.setScope(disk: true) }
@@ -258,6 +271,14 @@ struct EverySearchView: View {
             .help("重建索引")
         }
         .padding(.horizontal, 12).padding(.vertical, 7)
+    }
+
+    private var sortLabel: String {
+        switch mgr.sortKey {
+        case .name: return "名称排序"
+        case .size: return "大小排序"
+        case .mtime: return "时间排序"
+        }
     }
 
     // ── 键盘导航（隐藏按钮承接，ClipboardHistoryView 同款手法）──
