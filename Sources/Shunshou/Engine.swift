@@ -444,7 +444,7 @@ final class Engine: ObservableObject {
                  docked: docked, blacklist: cfg.dockingBlacklist, authorized: authorized)
     }
 
-    func toggleMaster() { cfg.toggleMaster(); cfgVersion += 1; ScreenshotManager.shared.refresh(); OcrManager.shared.refresh(); ClipboardManager.shared.refresh(); VoiceEngine.shared.refresh(); LauncherManager.shared.refresh() }
+    func toggleMaster() { cfg.toggleMaster(); cfgVersion += 1; ScreenshotManager.shared.refresh(); OcrManager.shared.refresh(); ClipboardManager.shared.refresh(); VoiceEngine.shared.refresh(); LauncherManager.shared.refresh(); EverySearchManager.shared.refresh() }
     func toggleDocking() { cfg.toggleDocking(); cfgVersion += 1 }
     func toggleScreenshot() { cfg.toggleScreenshot(); cfgVersion += 1; ScreenshotManager.shared.refresh() }
     func toggleOcr() { cfg.toggleOcr(); cfgVersion += 1; OcrManager.shared.refresh() }

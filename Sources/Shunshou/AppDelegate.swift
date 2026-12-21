@@ -17,6 +17,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var resignObserver: NSObjectProtocol?
 
     func applicationDidFinishLaunching(_ notification: Notification) {
+        // EverySearch 性能冒烟（--es-bench）：放单实例检查之前——宿主顺手 app 常驻在跑，
+        // bench 裸二进制同名会被单实例保护误杀（2026-12-21 实锤 pid 撞车 exit(0)）。
+        // bench 不挂任何 UI/热键，与常驻实例互不影响；输出 [es-bench] 后 exit(0)。
+        if EverySearchManager.handleDebugLaunchArgs() { return }
+
         // 单实例保护：已有自己在跑的实例直接退出（否则双开=状态栏双 logo，
         // 点击命中哪个全看系统心情——2026-11-15 用户实测两 logo 根因）
         let me = ProcessInfo.processInfo.processIdentifier
@@ -64,6 +69,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         LauncherManager.shared.refresh()
         // 语音输入：注册 ⌥V 热键（模型懒加载，首次触发才读盘；不含权限依赖）
         VoiceEngine.shared.start()
+        // EverySearch：注册 ⌥F 热键（索引懒加载，首次唤出才建；不含权限依赖）
+        EverySearchManager.shared.refresh()
         // 长截图自测入口（仅 --scrolltest 启动参数时生效）
         ScrollShotManager.handleDebugLaunchArgs()
 
@@ -76,6 +83,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             ("shunshou.voice",     { VoiceEngine.shared.hotKeyFired() }),
             ("shunshou.compress",  { CompressWindowController.shared.show() }),
             ("shunshou.bigfiles",  { BigFilesWindowController.shared.show() }),
+            ("shunshou.everysearch", { guard ConfigStore.shared.everySearchOn else { return }; EverySearchWindowController.shared.toggle() }),
             ("shunshou.launcher",  { SettingsWindowController.shared.show() }),
         ]
         for (name, action) in actions {

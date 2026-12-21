@@ -95,6 +95,11 @@ struct SettingsView: View {
     @State private var voiceInputMode = ConfigStore.shared.voiceInputModeRaw
     @State private var voiceAutoSend = ConfigStore.shared.voiceAutoSendRaw
     @State private var voiceKind = ConfigStore.shared.voiceRecognizerKindRaw   // 极速/精准双模型（2026-11-16）
+    // EverySearch（即时文件搜索，2026-12-21）
+    @State private var everySearchKey = ConfigStore.shared.everySearchHotKey
+    @State private var everySearchError: String?
+    @State private var everySearchOn = ConfigStore.shared.everySearchOn
+    @State private var everySearchScope = ConfigStore.shared.everySearchScopeRaw
     @State private var vocabSheet = false
     @State private var vocabCount = VocabStore.shared.entries.count
 
@@ -237,6 +242,13 @@ struct SettingsView: View {
                     textError = HotKeyCenter.shared.lastError[HotKeyCenter.ID.textTranslate]
                     notifyChanged()
                 }
+                hotKeyCell(label: "文件搜索", binding: $everySearchKey, error: everySearchError) { hk in
+                    everySearchKey = hk
+                    ConfigStore.shared.setEverySearchHotKey(hk)
+                    EverySearchManager.shared.refresh()
+                    everySearchError = HotKeyCenter.shared.lastError[HotKeyCenter.ID.everySearch]
+                    notifyChanged()
+                }
             }
             .padding(.horizontal, 10)
             Divider().opacity(0.5).padding(.horizontal, 18).padding(.vertical, 12)
@@ -288,7 +300,7 @@ struct SettingsView: View {
         }
     }
 
-    // 工具页：查找大文件删除方式
+    // 工具页：查找大文件删除方式 + EverySearch（即时文件搜索）
     private var toolsTab: some View {
         VStack(alignment: .leading, spacing: 0) {
             sectionTitle("查找大文件")
@@ -304,6 +316,36 @@ struct SettingsView: View {
                 .pickerStyle(.radioGroup)
                 .font(.system(size: 13.5))
                 Text("在「查找大文件」窗口选中条目后点「删除」或右键删除时生效。系统目录受保护不可删。")
+                    .font(.system(size: 12)).foregroundStyle(.tertiary)
+            }
+            .padding(.horizontal, 22)
+
+            // ── EverySearch（⌥F 即时文件搜索）──
+            sectionTitle("即时文件搜索")
+                .padding(.horizontal, 22).padding(.top, 16).padding(.bottom, 8)
+            HStack(spacing: 8) {
+                Text("Spotlight 式浮窗，输入即搜文件名（Everything 风格语法）")
+                    .font(.system(size: 12.5)).foregroundStyle(.secondary)
+                Spacer()
+                HandyToggle(isOn: everySearchOn) {
+                    everySearchOn.toggle()
+                    ConfigStore.shared.toggleEverySearch()
+                    EverySearchManager.shared.refresh()
+                }
+            }
+            .padding(.horizontal, 22).padding(.bottom, 8)
+            VStack(alignment: .leading, spacing: 8) {
+                Picker("索引范围", selection: $everySearchScope) {
+                    Text("我的用户文件夹（快，推荐）").tag("home")
+                    Text("整个磁盘（更全，占内存更多）").tag("disk")
+                }
+                .pickerStyle(.radioGroup)
+                .font(.system(size: 13.5))
+                .onChange(of: everySearchScope) { raw in
+                    ConfigStore.shared.setEverySearchScope(raw)
+                    EverySearchManager.shared.setScope(disk: raw == "disk")
+                }
+                Text("首次唤出（\(ConfigStore.shared.everySearchHotKey.display) 或面板点行）才建索引，索引常驻内存；切换范围会重建。")
                     .font(.system(size: 12)).foregroundStyle(.tertiary)
             }
             .padding(.horizontal, 22)

@@ -13,7 +13,7 @@ final class HotKeyCenter {
     static let shared = HotKeyCenter()
     static let signature = OSType(0x53534854)   // 'SSHT'
 
-    /// 热键编号（EventHotKeyID.id）：#1 截图标注、#2 OCR提字、#3 截屏翻译、#4 剪贴板历史、#5 语音输入、#6 划词翻译
+    /// 热键编号（EventHotKeyID.id）：#1 截图标注、#2 OCR提字、#3 截屏翻译、#4 剪贴板历史、#5 语音输入、#6 划词翻译、#7 EverySearch
     enum ID {
         static let capture = 1
         static let ocr = 2
@@ -21,6 +21,7 @@ final class HotKeyCenter {
         static let clipboard = 4
         static let voice = 5
         static let textTranslate = 6
+        static let everySearch = 7
     }
 
     private var handlerRef: EventHandlerRef?

@@ -26,6 +26,7 @@ struct PanelView: View {
     @State private var compressHover = false
     @State private var launcherHover = false
     @State private var bigfilesHover = false
+    @State private var everySearchHover = false
     // 快捷启动行：规则徽章跟设置页改动即时刷（rulesChanged 广播）
     @State private var launcherRules: [LaunchRule] = ConfigStore.shared.launchRules
     @State private var launcherOn: Bool = ConfigStore.shared.launcherOn
@@ -55,6 +56,7 @@ struct PanelView: View {
                     launcherBlock()
                     compressBlock()
                     bigfilesBlock()
+                    everySearchBlock()
                 }
                 .overlay(alignment: .top) {
                     if !engine.authorized { authBanner }
@@ -115,6 +117,7 @@ struct PanelView: View {
         return Button {
             engine.toggleMaster(); snapshot = engine.panelSnapshot()
             launcherOn = ConfigStore.shared.launcherOn   // 快捷启动行状态即时同步（否则它等 rulesChanged 通知才更新，视觉延迟）
+            textTranslateOn = ConfigStore.shared.textTranslateOn   // 划词行同款同步（它走独立 @State 不在 snapshot 里，漏了会视觉上还亮着）
         } label: {
             HStack(spacing: 3) {
                 VStack(spacing: 5) {
@@ -616,7 +619,7 @@ struct PanelView: View {
         .onHover { h in withAnimation(.easeOut(duration: 0.16)) { textTranslateHover = h } }
     }
 
-    // ── 功能七：查找大文件（点行 → 独立窗口：treemap 可视化 + 大小排序 + 移废纸篓）──
+    // ── 功能行：查找大文件（点行 → 独立窗口：扫描目标 / 进度 / treemap + 排序列表 / 面包屑 / 删除）──
     private func bigfilesBlock() -> some View {
         HStack(spacing: 9) {
             Image(systemName: "internaldrive")   // 经典 symbol
@@ -631,6 +634,23 @@ struct PanelView: View {
         .onTapGesture { NotificationCenter.default.post(name: .init("shunshou.bigfiles"), object: nil) }
         .background(RoundedRectangle(cornerRadius: 7).fill(bigfilesHover ? Color.primary.opacity(0.05) : .clear))
         .onHover { h in withAnimation(.easeOut(duration: 0.16)) { bigfilesHover = h } }
+    }
+
+    // ── 功能行：EverySearch 即时文件搜索（点行/⌥F → Spotlight 式浮窗，输入即搜）──
+    private func everySearchBlock() -> some View {
+        HStack(spacing: 9) {
+            Image(systemName: "sparkle.magnifyingglass")
+                .font(.system(size: 15)).foregroundStyle(.secondary)
+                .frame(width: 22)
+            Text("即时文件搜索").font(.system(size: 14, weight: .medium))
+            Spacer(minLength: 8)
+            Text("\(ConfigStore.shared.everySearchHotKey.display) 秒搜").font(.system(size: 10)).foregroundStyle(.tertiary)
+        }
+        .padding(.horizontal, 10).padding(.vertical, 7)
+        .contentShape(Rectangle())
+        .onTapGesture { NotificationCenter.default.post(name: .init("shunshou.everysearch"), object: nil) }
+        .background(RoundedRectangle(cornerRadius: 7).fill(everySearchHover ? Color.primary.opacity(0.05) : .clear))
+        .onHover { h in withAnimation(.easeOut(duration: 0.16)) { everySearchHover = h } }
     }
 
     // ── 功能六：快捷启动（热键开 app：运行→前台 / 未运行→启动；点行进设置页管理规则）──

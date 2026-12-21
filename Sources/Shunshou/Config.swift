@@ -15,6 +15,7 @@ struct HotKeyConfig: Codable, Equatable {
     static let cmdShiftV = HotKeyConfig(keyCode: 0x09, modifiers: 0x0300)   // ⌘⇧V 剪贴板历史
     static let optV = HotKeyConfig(keyCode: 0x09, modifiers: 0x0800)   // ⌥V 语音输入
     static let optD = HotKeyConfig(keyCode: 0x02, modifiers: 0x0800)   // ⌥D 划词翻译
+    static let optF = HotKeyConfig(keyCode: 0x03, modifiers: 0x0800)   // ⌥F EverySearch 即时文件搜索
 
     var display: String { HotKeyDisplay.string(for: self) }
 }
@@ -70,6 +71,11 @@ struct AppConfig: Codable {
     var compressMode: String? = nil      // 图片压缩落盘模式："replace"（默认）/ "saveAs"
     var launchRules: [LaunchRule]? = nil // 快捷启动规则（nil=空）
     var bigfilesDeleteMode: String? = nil // 查找大文件删除方式："trash"（默认，放废纸篓）/ "direct"（直接删除）
+
+    // ── EverySearch（即时文件搜索，2026-12-21，详见 调研-EverySearch-20261221.md）──
+    var everySearch: Bool? = true                 // 组件开关
+    var everySearchHotKey: HotKeyConfig? = .optF  // 快捷键（缺省 ⌥F；⌥A/S/T/D/V、⌘⇧V 已占）
+    var everySearchScope: String? = nil           // 索引范围："home"（默认，用户文件夹）/ "disk"（整个磁盘）
 
     // ── 语音输入（v22 MVP：本地 SenseVoice + 标点 + 词表替换，详见 工具/语音输入调研-20261115.md）──
     var voice: Bool? = true                       // 语音输入组件开关
@@ -271,6 +277,20 @@ final class ConfigStore {
     var bigfilesDeleteModeRaw: String { cfg.bigfilesDeleteMode ?? "trash" }
     func setBigfilesDeleteMode(_ raw: String) {
         cfg.bigfilesDeleteMode = raw; save()
+    }
+
+    // ── EverySearch ──
+    var everySearchOn: Bool { cfg.enabled && (cfg.everySearch ?? true) }
+    func toggleEverySearch() {
+        cfg.everySearch = !(cfg.everySearch ?? true); save()
+    }
+    var everySearchHotKey: HotKeyConfig { cfg.everySearchHotKey ?? .optF }
+    func setEverySearchHotKey(_ hk: HotKeyConfig) {
+        cfg.everySearchHotKey = hk; save()
+    }
+    var everySearchScopeRaw: String { cfg.everySearchScope ?? "home" }
+    func setEverySearchScope(_ raw: String) {
+        cfg.everySearchScope = raw; save()
     }
 
     // ── 语音输入 ──
