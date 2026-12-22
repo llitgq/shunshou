@@ -1,6 +1,6 @@
 <div align="center">
 
-<img src="assets/logo.png" width="128" alt="顺手 Shunshou">&nbsp;&nbsp;<img src="assets/divider.svg" height="96" alt="">&nbsp;&nbsp;<img src="assets/spock-wave.gif" width="132" alt="瓦肯礼 🖖">
+<img src="assets/logo.png" width="128" alt="顺手 Shunshou" align="middle">&nbsp;&nbsp;<img src="assets/divider.svg" height="112" alt="" align="middle">&nbsp;&nbsp;<img src="assets/spock-wave.gif" width="132" alt="瓦肯礼 🖖" align="middle">
 
 # 顺手 Shunshou
 
