@@ -2,3 +2,14 @@
 dist/
 *.dmg
 .DS_Store
+build/
+# 宣传片渲染工具链（本地保留，不进公开仓库）
+scripts/build-demo-segs.sh
+scripts/build-v3.mjs
+scripts/make-promo.sh
+scripts/render-promo-all.sh
+scripts/render-promo-frame.swift
+scripts/render-promo-overlay.swift
+scripts/render-v2.swift
+scripts/render-v3.mjs
+scripts/render-wave-gif.swift

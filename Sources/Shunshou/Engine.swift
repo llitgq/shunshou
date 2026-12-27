@@ -73,7 +73,10 @@ final class Engine: ObservableObject {
               AXUIElementCopyAttributeValue(w, kAXSizeAttribute as CFString, &size) == .success,
               let p = pos, let s = size else { return nil }
         var pt = CGPoint.zero, sz = CGSize.zero
-        guard AXValueGetValue(p as! AXValue, .cgPoint, &pt),
+        // 运行时类型核验（阶段3#15）：CF 类型 as? 恒真（编译器拒），必须 CFGetTypeID 检查
+        //——异常系统返回非 AXValue 时静默跳过，不再带病强转
+        guard CFGetTypeID(p) == AXValueGetTypeID(), CFGetTypeID(s) == AXValueGetTypeID(),
+              AXValueGetValue(p as! AXValue, .cgPoint, &pt),
               AXValueGetValue(s as! AXValue, .cgSize, &sz) else { return nil }
         return CGRect(origin: pt, size: sz)
     }
@@ -91,6 +94,7 @@ final class Engine: ObservableObject {
     /// ③ NSRunningApplication.activate 三保险（部分 app 只认这条）
     nonisolated static func bringToFront(_ pid: Int32, _ win: AXUIElement) {
         let appElement = AXUIElementCreateApplication(pid)
+        AXUIElementSetMessagingTimeout(appElement, 0.25)   // 阶段3#10：防无响应 app 拖卡点击处理
         AXUIElementSetAttributeValue(appElement, kAXFrontmostAttribute as CFString, kCFBooleanTrue)
         AXUIElementSetAttributeValue(win, kAXMainAttribute as CFString, kCFBooleanTrue)
         NSRunningApplication(processIdentifier: pid)?.activate(options: [])
@@ -126,6 +130,7 @@ final class Engine: ObservableObject {
                   let wins = winsRef as? [AXUIElement] else { continue }
             var usedAx = Set<ObjectIdentifier>()   // 防一个 AX 窗口被多条 CG 记录重复匹配
             for w in wins {
+                AXUIElementSetMessagingTimeout(w, 0.25)   // 阶段3#10：per-element 不继承——app 级设过，窗口级仍是默认；axFrame 轮询全走这些元素
                 var minimized: CFTypeRef?
                 AXUIElementCopyAttributeValue(w, kAXMinimizedAttribute as CFString, &minimized)
                 if let m = minimized as? Bool, m { continue }

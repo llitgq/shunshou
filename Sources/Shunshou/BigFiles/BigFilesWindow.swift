@@ -414,21 +414,28 @@ final class BigFilesQLController: NSObject, QLPreviewPanelDataSource, QLPreviewP
 
     private var currentNode: BFNode? { BigFilesManager.shared.selected }
 
-    // QLPreviewPanelDataSource
-    func numberOfPreviewItems(in panel: QLPreviewPanel!) -> Int { currentNode == nil ? 0 : 1 }
-
-    func previewPanel(_ panel: QLPreviewPanel!, previewItemAt index: Int) -> QLPreviewItem! {
-        guard let n = currentNode else { return nil }
-        return NSURL(fileURLWithPath: n.fullPath()) as QLPreviewItem   // NSURL 天然 conforms
+    // QLPreviewPanelDataSource/Delegate：协议要求 nonisolated；面板回调系统保证主线程调，
+    // 方法体 assumeIsolated 回 MainActor 域（阶段5 Swift 6 化）
+    nonisolated func numberOfPreviewItems(in panel: QLPreviewPanel!) -> Int {
+        MainActor.assumeIsolated { currentNode == nil ? 0 : 1 }
     }
 
-    // QLPreviewPanelDelegate：面板为 key 时空格(49)/Esc(53) 关闭回窗口
-    func previewPanel(_ panel: QLPreviewPanel!, handle event: NSEvent!) -> Bool {
-        if event.type == .keyDown && (event.keyCode == 49 || event.keyCode == 53) {
-            panel.orderOut(nil)
-            return true
+    nonisolated func previewPanel(_ panel: QLPreviewPanel!, previewItemAt index: Int) -> QLPreviewItem! {
+        MainActor.assumeIsolated {
+            guard let n = currentNode else { return nil }
+            return NSURL(fileURLWithPath: n.fullPath()) as QLPreviewItem   // NSURL 天然 conforms
         }
-        return false
+    }
+
+    // 面板为 key 时空格(49)/Esc(53) 关闭回窗口
+    nonisolated func previewPanel(_ panel: QLPreviewPanel!, handle event: NSEvent!) -> Bool {
+        MainActor.assumeIsolated {
+            if event.type == .keyDown && (event.keyCode == 49 || event.keyCode == 53) {
+                panel.orderOut(nil)
+                return true
+            }
+            return false
+        }
     }
 }
 

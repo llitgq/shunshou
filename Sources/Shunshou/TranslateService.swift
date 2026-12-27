@@ -124,15 +124,11 @@ enum TranslateEngine: String, Codable, CaseIterable, Identifiable {
             return "智谱 AI 开放平台 · glm-4-flash 模型免费，注册后在 API Keys 页创建密钥"
         }
     }
-    /// 凭据是否已配置（设置页提示 + 翻译前检查）
+    /// 凭据是否已配置（设置页提示 + 翻译前检查）。单一真源=provider.missingCredential（阶段3#14 后=Keychain）
     var credentialsConfigured: Bool {
-        let c = ConfigStore.shared.cfg
         switch self {
         case .system: return true
-        case .baidu: return !(c.baiduAppID ?? "").isEmpty && !(c.baiduKey ?? "").isEmpty
-        case .tencent: return !(c.tencentSecretId ?? "").isEmpty && !(c.tencentSecretKey ?? "").isEmpty
-        case .volc: return !(c.volcAccessKey ?? "").isEmpty && !(c.volcSecretKey ?? "").isEmpty
-        case .zhipu: return !(c.zhipuApiKey ?? "").isEmpty
+        default: return TranslateService.provider(for: self)?.missingCredential == nil
         }
     }
 }
@@ -226,67 +222,100 @@ private enum Sig {
     }
 }
 
-// ── HTTP 渠道统一入口（system 渠道走 SwiftUI translationTask，不经这里）──
-enum TranslateService {
-    static func translate(lines: [String], from: TranslateLanguage, to: TranslateLanguage,
-                          engine: TranslateEngine) async -> [String?] {
-        switch engine {
-        case .baidu:
-            return await BaiduTranslateService.translate(lines: lines, from: from.baidu, to: to.baidu)
-        case .tencent:
-            return await TencentTranslateService.translate(lines: lines, from: from.tencent, to: to.tencent)
-        case .volc:
-            return await VolcTranslateService.translate(lines: lines, from: from.volc, to: to.volc)
-        case .zhipu:
-            return await ZhipuTranslateService.translate(lines: lines, from: from, to: to)
-        case .system:
+// ── 渠道协议（阶段5）：一家渠道 = 一个 provider ──
+// 外壳统一（凭据短路 / 30s 超时 / 错误日志 / 拆行填充），签名各家保留——
+// MD5 GET / TC3 POST / V4 POST / Bearer POST 形态各异，合并反而添乱。
+private struct TranslateAPIError: Error { let detail: String }
+
+protocol TranslationProvider {
+    var engine: TranslateEngine { get }
+    /// 凭据缺失描述（nil = 齐，可发请求）
+    var missingCredential: String? { get }
+    /// 构造签名请求并解码 → 逐行译文；抛错由外壳统一记日志
+    func request(_ lines: [String], from: TranslateLanguage, to: TranslateLanguage) async throws -> [String?]
+}
+
+extension TranslationProvider {
+    func translate(_ lines: [String], from: TranslateLanguage, to: TranslateLanguage) async -> [String?] {
+        if let miss = missingCredential {
+            NSLog("[shunshou] \(engine.label)渠道未配置：\(miss)")
             return lines.map { _ in nil }
         }
+        do {
+            return try await request(lines, from: from, to: to)
+        } catch {
+            NSLog("[shunshou] \(engine.label)失败: \(error)")
+            return lines.map { _ in nil }
+        }
+    }
+    /// 30s 超时下限兜底（阶段3#6 红线：无超时 = 网络黑洞无限等）
+    func http(_ req: URLRequest) async throws -> Data {
+        var r = req
+        if r.timeoutInterval > 30 { r.timeoutInterval = 30 }
+        let (data, _) = try await URLSession.shared.data(for: r)
+        return data
+    }
+    /// 整段译文按 \n 拆回 count 行（不足补 nil，超出丢弃）
+    func splitLines(_ full: String, count: Int, skipEmpty: Bool = false) -> [String?] {
+        var out = Array(repeating: String?.none, count: count)
+        for (i, p) in full.components(separatedBy: "\n").enumerated() where i < out.count {
+            out[i] = (skipEmpty && p.isEmpty) ? nil : p
+        }
+        return out
+    }
+}
+
+// ── HTTP 渠道路由（system 渠道走 SwiftUI translationTask，不经这里）──
+enum TranslateService {
+    private static let providers: [TranslateEngine: TranslationProvider] = [
+        .baidu: BaiduProvider(), .tencent: TencentProvider(),
+        .volc: VolcProvider(), .zhipu: ZhipuProvider(),
+    ]
+    static func provider(for engine: TranslateEngine) -> TranslationProvider? { providers[engine] }
+
+    static func translate(lines: [String], from: TranslateLanguage, to: TranslateLanguage,
+                          engine: TranslateEngine) async -> [String?] {
+        guard let p = providers[engine] else { return lines.map { _ in nil } }
+        return await p.translate(lines, from: from, to: to)
     }
 }
 
 // ── 百度翻译：GET + appid + salt + sign（MD5(appid+q+salt+密钥)）──
 // 多行原文用 \n 合并一次请求（trans_result 返回数组按行拆回），省 QPS 也省调用次数。
-enum BaiduTranslateService {
-    static func translate(lines: [String], from: String, to: String) async -> [String?] {
+struct BaiduProvider: TranslationProvider {
+    let engine = TranslateEngine.baidu
+    var missingCredential: String? {
+        let c = ConfigStore.shared
+        if c.baiduAppID.isEmpty { return "appid" }
+        if c.baiduKey.isEmpty { return "key" }
+        return nil
+    }
+    func request(_ lines: [String], from: TranslateLanguage, to: TranslateLanguage) async throws -> [String?] {
         let cfg = ConfigStore.shared
-        guard let appid = cfg.cfg.baiduAppID, !appid.isEmpty,
-              let key = cfg.cfg.baiduKey, !key.isEmpty else {
-            NSLog("[shunshou] 百度翻译渠道未配置 appid/key")
-            return lines.map { _ in nil }
-        }
         let joined = lines.joined(separator: "\n")
         let salt = String(Int(Date().timeIntervalSince1970))
-        let md5sign = md5(appid + joined + salt + key)
+        let md5sign = md5(cfg.baiduAppID + joined + salt + cfg.baiduKey)
         var comps = URLComponents(string: "https://fanyi-api.baidu.com/api/trans/vip/translate")!
         comps.queryItems = [
             .init(name: "q", value: joined),
-            .init(name: "from", value: from),
-            .init(name: "to", value: to),
-            .init(name: "appid", value: appid),
+            .init(name: "from", value: from.baidu),
+            .init(name: "to", value: to.baidu),
+            .init(name: "appid", value: cfg.baiduAppID),
             .init(name: "salt", value: salt),
             .init(name: "sign", value: md5sign),
         ]
-        guard let url = comps.url else { return lines.map { _ in nil } }
-        do {
-            let (data, _) = try await URLSession.shared.data(from: url)
-            let resp = try JSONDecoder().decode(BaiduResponse.self, from: data)
-            if let code = resp.error_code {
-                NSLog("[shunshou] 百度翻译报错 code=\(code) msg=\(resp.error_msg ?? "")")
-                return lines.map { _ in nil }
-            }
-            var out = Array(repeating: String?.none, count: lines.count)
-            for (i, item) in (resp.trans_result ?? []).enumerated() where i < out.count {
-                out[i] = item.dst
-            }
-            return out
-        } catch {
-            NSLog("[shunshou] 百度翻译请求失败: \(error)")
-            return lines.map { _ in nil }
+        guard let url = comps.url else { throw TranslateAPIError(detail: "URL 构造失败") }
+        let data = try await http(URLRequest(url: url))
+        let resp = try JSONDecoder().decode(BaiduResponse.self, from: data)
+        if let code = resp.error_code {
+            throw TranslateAPIError(detail: "code=\(code) msg=\(resp.error_msg ?? "")")
         }
+        var out = Array(repeating: String?.none, count: lines.count)
+        for (i, item) in (resp.trans_result ?? []).enumerated() where i < out.count { out[i] = item.dst }
+        return out
     }
 
-    static func md5(_ s: String) -> String {
+    private func md5(_ s: String) -> String {
         Insecure.MD5.hash(data: Data(s.utf8)).map { String(format: "%02x", $0) }.joined()
     }
 }
@@ -300,23 +329,25 @@ private struct BaiduResponse: Decodable {
 
 // ── 腾讯云机器翻译 TMT：TC3-HMAC-SHA256 签名（POST JSON → tmt.tencentcloudapi.com）──
 // TextTranslate / Version 2018-03-21；密钥=SecretId+SecretKey；多行 \n 合并一次请求按行拆回。
-enum TencentTranslateService {
-    static func translate(lines: [String], from: String, to: String) async -> [String?] {
+struct TencentProvider: TranslationProvider {
+    let engine = TranslateEngine.tencent
+    var missingCredential: String? {
+        let c = ConfigStore.shared
+        if c.tencentSecretId.isEmpty { return "SecretId" }
+        if c.tencentSecretKey.isEmpty { return "SecretKey" }
+        return nil
+    }
+    func request(_ lines: [String], from: TranslateLanguage, to: TranslateLanguage) async throws -> [String?] {
         let cfg = ConfigStore.shared
-        guard let secretId = cfg.cfg.tencentSecretId, !secretId.isEmpty,
-              let secretKey = cfg.cfg.tencentSecretKey, !secretKey.isEmpty else {
-            NSLog("[shunshou] 腾讯翻译渠道未配置 SecretId/SecretKey")
-            return lines.map { _ in nil }
-        }
         let host = "tmt.tencentcloudapi.com"
         let service = "tmt"
         let bodyDict: [String: Any] = [
             "SourceText": lines.joined(separator: "\n"),
-            "Source": from, "Target": to, "ProjectId": 0,
+            "Source": from.tencent, "Target": to.tencent, "ProjectId": 0,
         ]
         guard let bodyData = try? JSONSerialization.data(withJSONObject: bodyDict),
               let bodyStr = String(data: bodyData, encoding: .utf8) else {
-            return lines.map { _ in nil }
+            throw TranslateAPIError(detail: "请求体序列化失败")
         }
         let ts = String(Int(Date().timeIntervalSince1970))
         let df = DateFormatter()
@@ -327,11 +358,11 @@ enum TencentTranslateService {
         let bodyHash = Sig.sha256Hex(bodyStr)
         let canonical = "POST\n/\n\ncontent-type:application/json; charset=utf-8\nhost:\(host)\n\ncontent-type;host\n\(bodyHash)"
         let stringToSign = "TC3-HMAC-SHA256\n\(ts)\n\(date)/\(service)/tc3_request\n\(Sig.sha256Hex(canonical))"
-        let kDate = Sig.hmacSHA256(key: Data("TC3\(secretKey)".utf8), data: Data(date.utf8))
+        let kDate = Sig.hmacSHA256(key: Data("TC3\(cfg.tencentSecretKey)".utf8), data: Data(date.utf8))
         let kService = Sig.hmacSHA256(key: kDate, data: Data(service.utf8))
         let kSigning = Sig.hmacSHA256(key: kService, data: Data("tc3_request".utf8))
         let signature = Sig.hex(Sig.hmacSHA256(key: kSigning, data: Data(stringToSign.utf8)))
-        let auth = "TC3-HMAC-SHA256 Credential=\(secretId)/\(date)/\(service)/tc3_request, SignedHeaders=content-type;host, Signature=\(signature)"
+        let auth = "TC3-HMAC-SHA256 Credential=\(cfg.tencentSecretId)/\(date)/\(service)/tc3_request, SignedHeaders=content-type;host, Signature=\(signature)"
         var req = URLRequest(url: URL(string: "https://\(host)/")!)
         req.httpMethod = "POST"
         req.httpBody = bodyData
@@ -341,22 +372,15 @@ enum TencentTranslateService {
         req.setValue(ts, forHTTPHeaderField: "X-TC-Timestamp")
         req.setValue("2018-03-21", forHTTPHeaderField: "X-TC-Version")
         req.setValue("TextTranslate", forHTTPHeaderField: "X-TC-Action")
-        do {
-            let (data, _) = try await URLSession.shared.data(for: req)
-            let resp = try JSONDecoder().decode(TencentResponse.self, from: data)
-            if let err = resp.Response?.Error {
-                NSLog("[shunshou] 腾讯翻译报错 code=\(err.Code) msg=\(err.Message)")
-                return lines.map { _ in nil }
-            }
-            guard let full = resp.Response?.TargetText else { return lines.map { _ in nil } }
-            let parts = full.components(separatedBy: "\n")
-            var out = Array(repeating: String?.none, count: lines.count)
-            for (i, p) in parts.enumerated() where i < out.count { out[i] = p }
-            return out
-        } catch {
-            NSLog("[shunshou] 腾讯翻译请求失败: \(error)")
-            return lines.map { _ in nil }
+        let data = try await http(req)
+        let resp = try JSONDecoder().decode(TencentResponse.self, from: data)
+        if let err = resp.Response?.Error {
+            throw TranslateAPIError(detail: "code=\(err.Code ?? "?") msg=\(err.Message ?? "")")
         }
+        guard let full = resp.Response?.TargetText else {
+            throw TranslateAPIError(detail: "响应无译文")
+        }
+        return splitLines(full, count: lines.count)
     }
 }
 
@@ -371,24 +395,26 @@ private struct TencentResponse: Decodable {
 
 // ── 火山引擎机器翻译：V4 签名（AWS SigV4 风格，POST → translate.volcengineapi.com）──
 // TranslateText / Version 2020-06-01 / region cn-north-1；密钥=AccessKey+SecretKey。
-enum VolcTranslateService {
-    static func translate(lines: [String], from: String, to: String) async -> [String?] {
+struct VolcProvider: TranslationProvider {
+    let engine = TranslateEngine.volc
+    var missingCredential: String? {
+        let c = ConfigStore.shared
+        if c.volcAccessKey.isEmpty { return "AccessKey" }
+        if c.volcSecretKey.isEmpty { return "SecretKey" }
+        return nil
+    }
+    func request(_ lines: [String], from: TranslateLanguage, to: TranslateLanguage) async throws -> [String?] {
         let cfg = ConfigStore.shared
-        guard let accessKey = cfg.cfg.volcAccessKey, !accessKey.isEmpty,
-              let secretKey = cfg.cfg.volcSecretKey, !secretKey.isEmpty else {
-            NSLog("[shunshou] 火山翻译渠道未配置 AccessKey/SecretKey")
-            return lines.map { _ in nil }
-        }
         let host = "translate.volcengineapi.com"
         let query = "Action=TranslateText&Version=2020-06-01"
         let bodyDict: [String: Any] = [
-            "TargetLanguage": to,
-            "SourceLanguage": from,
+            "TargetLanguage": to.volc,
+            "SourceLanguage": from.volc,
             "TextList": [lines.joined(separator: "\n")],
         ]
         guard let bodyData = try? JSONSerialization.data(withJSONObject: bodyDict),
               let bodyStr = String(data: bodyData, encoding: .utf8) else {
-            return lines.map { _ in nil }
+            throw TranslateAPIError(detail: "请求体序列化失败")
         }
         let df = DateFormatter()
         df.dateFormat = "yyyyMMdd'T'HHmmss'Z'"
@@ -399,12 +425,12 @@ enum VolcTranslateService {
         let bodyHash = Sig.sha256Hex(bodyStr)
         let canonical = "POST\n/\n\(query)\ncontent-type:application/json\nhost:\(host)\nx-content-sha256:\(bodyHash)\nx-date:\(xDate)\n\ncontent-type;host;x-content-sha256;x-date\n\(bodyHash)"
         let stringToSign = "HMAC-SHA256\n\(xDate)\n\(dateOnly)/\(region)/\(service)/request\n\(Sig.sha256Hex(canonical))"
-        var k = Sig.hmacSHA256(key: Data(secretKey.utf8), data: Data(dateOnly.utf8))
+        var k = Sig.hmacSHA256(key: Data(cfg.volcSecretKey.utf8), data: Data(dateOnly.utf8))
         k = Sig.hmacSHA256(key: k, data: Data(region.utf8))
         k = Sig.hmacSHA256(key: k, data: Data(service.utf8))
         k = Sig.hmacSHA256(key: k, data: Data("request".utf8))
         let signature = Sig.hex(Sig.hmacSHA256(key: k, data: Data(stringToSign.utf8)))
-        let auth = "HMAC-SHA256 Credential=\(accessKey)/\(dateOnly)/\(region)/\(service)/request, SignedHeaders=content-type;host;x-content-sha256;x-date, Signature=\(signature)"
+        let auth = "HMAC-SHA256 Credential=\(cfg.volcAccessKey)/\(dateOnly)/\(region)/\(service)/request, SignedHeaders=content-type;host;x-content-sha256;x-date, Signature=\(signature)"
         var req = URLRequest(url: URL(string: "https://\(host)/?\(query)")!)
         req.httpMethod = "POST"
         req.httpBody = bodyData
@@ -413,25 +439,15 @@ enum VolcTranslateService {
         req.setValue(xDate, forHTTPHeaderField: "X-Date")
         req.setValue(bodyHash, forHTTPHeaderField: "X-Content-Sha256")
         req.setValue(auth, forHTTPHeaderField: "Authorization")
-        do {
-            let (data, _) = try await URLSession.shared.data(for: req)
-            let resp = try JSONDecoder().decode(VolcResponse.self, from: data)
-            if let err = resp.ResponseMetadata?.Error {
-                NSLog("[shunshou] 火山翻译报错 code=\(err.Code) msg=\(err.Message)")
-                return lines.map { _ in nil }
-            }
-            guard let full = resp.TranslationList?.first?.Translation else {
-                NSLog("[shunshou] 火山翻译响应无译文")
-                return lines.map { _ in nil }
-            }
-            let parts = full.components(separatedBy: "\n")
-            var out = Array(repeating: String?.none, count: lines.count)
-            for (i, p) in parts.enumerated() where i < out.count { out[i] = p }
-            return out
-        } catch {
-            NSLog("[shunshou] 火山翻译请求失败: \(error)")
-            return lines.map { _ in nil }
+        let data = try await http(req)
+        let resp = try JSONDecoder().decode(VolcResponse.self, from: data)
+        if let err = resp.ResponseMetadata?.Error {
+            throw TranslateAPIError(detail: "code=\(err.Code ?? "?") msg=\(err.Message ?? "")")
         }
+        guard let full = resp.TranslationList?.first?.Translation else {
+            throw TranslateAPIError(detail: "响应无译文")
+        }
+        return splitLines(full, count: lines.count)
     }
 }
 
@@ -448,13 +464,13 @@ private struct VolcResponse: Decodable {
 // ── 智谱翻译：OpenAI 兼容 v4 端点，glm-4-flash 免费模型（2026-12-08 实测通、输出干净）──
 // 红线不变：key 由用户自填（注册 open.bigmodel.cn 免费拿），绝不内置。
 // 免费模型保险：严苛提示词（逐行同数）+ 译文清洗（剥 <think> 残留/代码围栏/成对引号）。
-enum ZhipuTranslateService {
-    static func translate(lines: [String], from: TranslateLanguage, to: TranslateLanguage) async -> [String?] {
+struct ZhipuProvider: TranslationProvider {
+    let engine = TranslateEngine.zhipu
+    var missingCredential: String? {
+        ConfigStore.shared.zhipuApiKey.isEmpty ? "API Key" : nil
+    }
+    func request(_ lines: [String], from: TranslateLanguage, to: TranslateLanguage) async throws -> [String?] {
         let cfg = ConfigStore.shared
-        guard let key = cfg.cfg.zhipuApiKey, !key.isEmpty else {
-            NSLog("[shunshou] 智谱翻译渠道未配置 API Key")
-            return lines.map { _ in nil }
-        }
         let sys = "你是翻译引擎。用户输入为多行文本：把每一行从\(from.label)翻译成\(to.label)，"
             + "输出必须与输入行数完全相同、每行一行译文、顺序一一对应。"
             + "只输出译文本身，不要编号、解释、引号或代码围栏。"
@@ -467,33 +483,24 @@ enum ZhipuTranslateService {
             ],
         ]
         guard let bodyData = try? JSONSerialization.data(withJSONObject: body) else {
-            return lines.map { _ in nil }
+            throw TranslateAPIError(detail: "请求体序列化失败")
         }
         var req = URLRequest(url: URL(string: "https://open.bigmodel.cn/api/paas/v4/chat/completions")!)
         req.httpMethod = "POST"
-        req.timeoutInterval = 30
-        req.setValue("Bearer \(key)", forHTTPHeaderField: "Authorization")
+        req.setValue("Bearer \(cfg.zhipuApiKey)", forHTTPHeaderField: "Authorization")
         req.setValue("application/json", forHTTPHeaderField: "Content-Type")
         req.httpBody = bodyData
-        do {
-            let (data, _) = try await URLSession.shared.data(for: req)
-            let resp = try JSONDecoder().decode(ZhipuResponse.self, from: data)
-            guard let content = resp.choices?.first?.message?.content else {
-                NSLog("[shunshou] 智谱翻译响应无译文")
-                return lines.map { _ in nil }
-            }
-            let parts = clean(content).components(separatedBy: "\n")
-            var out = Array(repeating: String?.none, count: lines.count)
-            for (i, p) in parts.enumerated() where i < out.count { out[i] = p.isEmpty ? nil : p }
-            return out
-        } catch {
-            NSLog("[shunshou] 智谱翻译请求失败: \(error)")
-            return lines.map { _ in nil }
+        let data = try await http(req)
+        let resp = try JSONDecoder().decode(ZhipuResponse.self, from: data)
+        guard let content = resp.choices?.first?.message?.content else {
+            throw TranslateAPIError(detail: "响应无译文")
         }
+        // 空行→nil：LLM 偶发吞空行，nil 让上层按「未译」呈现而不是空串
+        return splitLines(clean(content), count: lines.count, skipEmpty: true)
     }
 
     /// 免费模型输出清洗：只保成品译文（剥思考残留/围栏/成对引号）
-    static func clean(_ s: String) -> String {
+    func clean(_ s: String) -> String {
         var t = s
         if let r = t.range(of: "</think>") { t = String(t[r.upperBound...]) }   // 思考在前译文在后：剥思考块
         t = t.trimmingCharacters(in: .whitespacesAndNewlines)

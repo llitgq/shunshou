@@ -144,6 +144,7 @@ struct OcrCardView: View {
     @State private var translationConfig: TranslationSession.Configuration?
     @State private var dirOverride: Bool? = nil        // nil=自动检测源语言；true=源中文；false=源目标语言（⇄ 按钮）
     @State private var showOriginal = true             // 翻译模式的原文对照显隐（eye 开关/收起只读译文）
+    @State private var translateGen = 0                // 翻译代际号：每轮 startTranslate +1，旧请求结果过代即弃（阶段3#7）
     @State private var targetLangID: String = ConfigStore.shared.translateTargetLangID   // 目标语言偏好跨次记忆
 
     private var targetLang: TranslateLanguage {
@@ -238,6 +239,8 @@ struct OcrCardView: View {
         mode = .translated
         channelResults = active.map { ChannelTranslation(engine: $0, texts: Array(repeating: nil, count: segments.count)) }
         translating = true
+        translateGen += 1
+        let gen = translateGen
         // Apple 系统翻译：config 赋值触发 translationTask（与其他渠道并行）；首次语言对弹语言包下载
         if let si = active.firstIndex(of: .system) {
             translationConfig = TranslationSession.Configuration(
@@ -251,6 +254,7 @@ struct OcrCardView: View {
         for e in active where e != .system {
             Task { @MainActor in
                 let result = await TranslateService.translate(lines: segments, from: src, to: tgt, engine: e)
+                guard gen == translateGen else { return }   // 过代结果丢弃：换向/换语言后旧请求不覆盖新槽
                 if let idx = channelResults.firstIndex(where: { $0.engine == e }) {
                     channelResults[idx].texts = result
                     channelResults[idx].done = true
@@ -295,11 +299,14 @@ struct OcrCardView: View {
 
     private func runTranslation(_ session: TranslationSession) async {
         guard !segments.isEmpty, let idx = channelResults.firstIndex(where: { $0.engine == .system }) else { return }
+        let gen = translateGen
         for i in segments.indices {
+            if gen != translateGen { return }   // 过代即弃：换向/换语言开新一轮后，旧会话不再写入
             if let t = try? await session.translate(segments[i]) {
                 channelResults[idx].texts[i] = t.targetText
             }
         }
+        guard gen == translateGen else { return }
         channelResults[idx].done = true
         channelFinishedIfAll()
     }

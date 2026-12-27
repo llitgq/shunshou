@@ -47,6 +47,34 @@ struct CompressResult: Identifiable {
     }
 }
 
+/// 压缩/转换全局并发闸（压缩窗+转换窗共用一个额度）：
+/// 批量拖入几十个文件时每个 entry 各起一个 Task，CLI/ImageIO 全部同时开跑会把机器拖死。
+/// 闸放服务层而不是窗口层：两个窗口共享额度，语义=「整机最多同时压 2 张」；
+/// entry 初始文案「排队中…」天然匹配排队语义，UI 零改动。
+private actor CompressGate {
+    static let shared = CompressGate()
+    private let permits = 2
+    private var running = 0
+    private var waiters: [CheckedContinuation<Void, Never>] = []
+
+    func acquire() async {
+        if running < permits {
+            running += 1
+            return
+        }
+        await withCheckedContinuation { waiters.append($0) }
+    }
+
+    /// 释放名额：有等待者则直接转交（running 不减），否则归还
+    func release() {
+        if !waiters.isEmpty {
+            waiters.removeFirst().resume()
+        } else {
+            running -= 1
+        }
+    }
+}
+
 @MainActor
 final class ImageCompressService: ObservableObject {
     static let shared = ImageCompressService()
@@ -77,7 +105,15 @@ final class ImageCompressService: ObservableObject {
     }
 
     /// 单文件压缩入口。异步起 CLI，压到临时文件，成功且变小才落盘。
+    /// 并发闸外壳：批量拖入时排队（最多 2 个同时在压），本体在 compressInner。
     func compress(_ url: URL, mode: CompressMode) async -> CompressResult {
+        await CompressGate.shared.acquire()
+        let r = await compressInner(url, mode: mode)
+        await CompressGate.shared.release()
+        return r
+    }
+
+    private func compressInner(_ url: URL, mode: CompressMode) async -> CompressResult {
         let attrs = try? FileManager.default.attributesOfItem(atPath: url.path)
         let originalSize = (attrs?[.size] as? Int) ?? 0
         var result = CompressResult(url: url, originalSize: originalSize, message: "压缩中…")
@@ -205,7 +241,8 @@ final class ImageCompressService: ObservableObject {
         return result
     }
 
-    /// CLI 子进程：后台队列起 Process，async 返回 (exitCode, stderr)——失败时 stderr 上屏给用户
+    /// CLI 子进程：后台队列起 Process，async 返回 (exitCode, stderr)——失败时 stderr 上屏给用户。
+    /// 60s 看门狗（阶段3#8）：CLI 卡死（损坏大图/CLI bug）不再无限占住并发闸名额。
     private func runProcess(_ launchPath: String, args: [String]) async -> (Int32, String) {
         await withCheckedContinuation { cont in
             DispatchQueue.global(qos: .userInitiated).async {
@@ -217,13 +254,27 @@ final class ImageCompressService: ObservableObject {
                 p.standardError = errPipe
                 do {
                     try p.run()
-                    let errData = errPipe.fileHandleForReading.readDataToEndOfFile()
-                    p.waitUntilExit()
-                    let errText = String(data: errData, encoding: .utf8) ?? ""
-                    cont.resume(returning: (p.terminationStatus, errText))
                 } catch {
                     cont.resume(returning: (-1, error.localizedDescription))
+                    return
                 }
+                // 看门狗：60s 先 terminate，5s 宽限后强杀（正常压缩几秒完成，60s = 卡死）
+                let watchdog = DispatchWorkItem {
+                    guard p.isRunning else { return }
+                    p.terminate()
+                    DispatchQueue.global().asyncAfter(deadline: .now() + 5) {
+                        if p.isRunning { kill(p.processIdentifier, SIGKILL) }
+                    }
+                }
+                DispatchQueue.global().asyncAfter(deadline: .now() + 60, execute: watchdog)
+                let errData = errPipe.fileHandleForReading.readDataToEndOfFile()   // 阻塞到 EOF（退出或被杀）
+                p.waitUntilExit()
+                watchdog.cancel()
+                var errText = String(data: errData, encoding: .utf8) ?? ""
+                if errText.isEmpty, p.terminationReason == .uncaughtSignal {
+                    errText = "进程异常终止（60s 超时或崩溃）"
+                }
+                cont.resume(returning: (p.terminationStatus, errText))
             }
         }
     }
@@ -254,7 +305,15 @@ final class ImageCompressService: ObservableObject {
     }
 
     /// 任意图片转目标格式：同目录出「原名.ext」（重名加序号），永远不替换源文件
+    /// 并发闸外壳与压缩同额度（压缩+转换合计最多 2 个同时在跑）
     func convert(_ url: URL, target: ConvertTarget) async -> CompressResult {
+        await CompressGate.shared.acquire()
+        let r = await convertInner(url, target: target)
+        await CompressGate.shared.release()
+        return r
+    }
+
+    private func convertInner(_ url: URL, target: ConvertTarget) async -> CompressResult {
         let attrs = try? FileManager.default.attributesOfItem(atPath: url.path)
         let originalSize = (attrs?[.size] as? Int) ?? 0
         var result = CompressResult(url: url, originalSize: originalSize, message: "转换中…")

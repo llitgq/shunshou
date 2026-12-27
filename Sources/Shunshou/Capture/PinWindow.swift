@@ -98,8 +98,14 @@ final class PinController: NSObject, NSWindowDelegate {
         sp.nameFieldStringValue = "顺手贴图-\(df.string(from: Date())).png"
         sp.begin { resp in
             guard resp == .OK, let url = sp.url else { return }
-            try? AnnotationRenderer.pngData(self.image)?.write(to: url)
-            SoundFX.play("Bottle")   // 贴图另存完成
+            // 写盘失败有声反馈（阶段6）：try? 静默失败 = 用户以为存好了其实没有
+            if let data = AnnotationRenderer.pngData(self.image),
+               (try? data.write(to: url, options: .atomic)) != nil {
+                SoundFX.play("Bottle")   // 贴图另存完成
+            } else {
+                SoundFX.play("Basso")
+                Log.e("贴图另存失败：\(url.path)（磁盘满/权限？）")
+            }
         }
     }
 

@@ -54,6 +54,9 @@ struct SettingsView: View {
     @State private var textKey = ConfigStore.shared.textTranslateHotKey
     @State private var textTranslateOn = ConfigStore.shared.textTranslateOn
     @State private var nearMouseMode = ConfigStore.shared.textTranslateNearMouse
+    @State private var loginItemOn = LoginItem.isEnabled          // 登录自启动（阶段3#9）
+    @State private var loginItemError: String?
+    @State private var sensitiveFilterOn = ConfigStore.shared.clipboardSensitiveFilterOn  // 剪贴板敏感过滤（阶段3#13）
     @State private var svcEnabled: [String: Bool] = Dictionary(
         uniqueKeysWithValues: TranslateEngine.allCases.map {
             ($0.rawValue, ConfigStore.shared.isTranslateEnabled($0))
@@ -251,6 +254,19 @@ struct SettingsView: View {
                 }
             }
             .padding(.horizontal, 10)
+
+            // ── 剪贴板敏感内容过滤（阶段3#13）──
+            HStack(spacing: 8) {
+                Text("复制到私钥/密钥类内容、或从终端复制时，不记入剪贴板历史")
+                    .font(.system(size: 12)).foregroundStyle(.secondary)
+                Spacer()
+                HandyToggle(isOn: sensitiveFilterOn) {
+                    sensitiveFilterOn.toggle()
+                    ConfigStore.shared.setClipboardSensitiveFilter(sensitiveFilterOn)
+                }
+            }
+            .padding(.horizontal, 10).padding(.top, 10)
+
             Divider().opacity(0.5).padding(.horizontal, 18).padding(.vertical, 12)
 
             // ── 快捷启动（热键开 app：运行中→前台 / 未运行→启动）──
@@ -300,9 +316,39 @@ struct SettingsView: View {
         }
     }
 
-    // 工具页：查找大文件删除方式 + EverySearch（即时文件搜索）
+    /// 登录自启动开关：失败回滚到系统真实状态并在行内报错（开发形态裸二进制必失败）
+    private func toggleLoginItem() {
+        do {
+            try LoginItem.setEnabled(loginItemOn)
+            loginItemError = nil
+        } catch {
+            loginItemOn = LoginItem.isEnabled
+            loginItemError = error.localizedDescription
+        }
+    }
+
+    // 工具页：通用（登录自启动）+ 查找大文件删除方式 + EverySearch（即时文件搜索）
     private var toolsTab: some View {
         VStack(alignment: .leading, spacing: 0) {
+            // ── 通用：登录自启动（阶段3#9）──
+            sectionTitle("通用")
+                .padding(.horizontal, 22).padding(.top, 18).padding(.bottom, 8)
+            HStack(spacing: 8) {
+                Text("开机登录后自动运行顺手")
+                    .font(.system(size: 12.5)).foregroundStyle(.secondary)
+                Spacer()
+                HandyToggle(isOn: loginItemOn) {
+                    loginItemOn.toggle()
+                    toggleLoginItem()
+                }
+            }
+            .padding(.horizontal, 22).padding(.bottom, 4)
+            if let err = loginItemError {
+                Text("设置失败：\(err)（开发形态裸二进制不支持注册登录项，打包 .app 后可用）")
+                    .font(.system(size: 12)).foregroundStyle(.orange)
+                    .padding(.horizontal, 22).padding(.bottom, 8)
+            }
+
             sectionTitle("查找大文件")
                 .padding(.horizontal, 22).padding(.top, 18).padding(.bottom, 8)
             VStack(alignment: .leading, spacing: 8) {
@@ -695,25 +741,25 @@ struct SettingsView: View {
                         fieldRow("AppID", binding: $baiduAppID) {
                             ConfigStore.shared.setBaidu(appID: baiduAppID)
                         }
-                        fieldRow("密钥", binding: $baiduKey) {
+                        fieldRow("密钥", binding: $baiduKey, secure: true) {
                             ConfigStore.shared.setBaidu(key: baiduKey)
                         }
                     case .tencent:
                         fieldRow("SecretId", binding: $tencentSecretId, labelWidth: 82) {
                             ConfigStore.shared.setTencent(secretId: tencentSecretId)
                         }
-                        fieldRow("SecretKey", binding: $tencentSecretKey, labelWidth: 82) {
+                        fieldRow("SecretKey", binding: $tencentSecretKey, labelWidth: 82, secure: true) {
                             ConfigStore.shared.setTencent(secretKey: tencentSecretKey)
                         }
                     case .volc:
                         fieldRow("AccessKey", binding: $volcAccessKey, labelWidth: 82) {
                             ConfigStore.shared.setVolc(accessKey: volcAccessKey)
                         }
-                        fieldRow("SecretKey", binding: $volcSecretKey, labelWidth: 82) {
+                        fieldRow("SecretKey", binding: $volcSecretKey, labelWidth: 82, secure: true) {
                             ConfigStore.shared.setVolc(secretKey: volcSecretKey)
                         }
                     case .zhipu:
-                        fieldRow("API Key", binding: $zhipuApiKey, labelWidth: 82) {
+                        fieldRow("API Key", binding: $zhipuApiKey, labelWidth: 82, secure: true) {
                             ConfigStore.shared.setZhipu(key: zhipuApiKey)
                         }
                     case .system:
@@ -911,13 +957,21 @@ struct SettingsView: View {
     }
 
     private func fieldRow(_ label: String, binding: Binding<String>, labelWidth: CGFloat = 60,
-                          commit: @escaping () -> Void) -> some View {
+                          secure: Bool = false, commit: @escaping () -> Void) -> some View {
         HStack(spacing: 12) {
             Text(label).font(.system(size: 14.5)).frame(width: labelWidth, alignment: .leading)
-            TextField("", text: binding)
-                .textFieldStyle(.roundedBorder)
-                .font(.system(size: 14.5))
-                .onChange(of: binding.wrappedValue) { _ in commit() }
+            if secure {
+                // 密钥行用 SecureField（阶段3#14：内容打码，防旁人瞥屏；输入逻辑与 TextField 全同）
+                SecureField("", text: binding)
+                    .textFieldStyle(.roundedBorder)
+                    .font(.system(size: 14.5))
+                    .onChange(of: binding.wrappedValue) { _ in commit() }
+            } else {
+                TextField("", text: binding)
+                    .textFieldStyle(.roundedBorder)
+                    .font(.system(size: 14.5))
+                    .onChange(of: binding.wrappedValue) { _ in commit() }
+            }
         }
     }
 
@@ -965,6 +1019,7 @@ final class KeyRecorderButton: NSView {
     var axLabel = "快捷键"          // AX 标签（representable 按 row 设置）
     private(set) var recording = false
     private var monitor: Any?
+    private var closeObserver: NSObjectProtocol?
 
     init(value: HotKeyConfig) {
         self.value = value
@@ -1039,6 +1094,17 @@ final class KeyRecorderButton: NSView {
             self.handleKey(e)
             return nil   // 录制期间吃掉本窗所有键盘事件
         }
+        // 悬挂兜底：设置窗 isReleasedWhenClosed=false，点红色关闭只 close 不拆
+        // SwiftUI 树 → dismantleNSView 不触发。录制中被关窗 = monitor 继续吃
+        // 全 app 的 keyDown、热键永久挂起。听 willClose 强制收尾；
+        // stopRecording 幂等，与 dismantle 两道兜底叠加无副作用。
+        if let w = window {
+            closeObserver = NotificationCenter.default.addObserver(
+                forName: NSWindow.willCloseNotification, object: w, queue: .main
+            ) { [weak self] _ in
+                self?.stopRecording(cancelOnly: true)
+            }
+        }
     }
 
     private func handleKey(_ e: NSEvent) {
@@ -1060,6 +1126,7 @@ final class KeyRecorderButton: NSView {
         recording = false
         needsDisplay = true
         if let m = monitor { NSEvent.removeMonitor(m); monitor = nil }
+        if let o = closeObserver { NotificationCenter.default.removeObserver(o); closeObserver = nil }
         HotKeyCenter.shared.resumeAll()
         _ = cancelOnly
     }

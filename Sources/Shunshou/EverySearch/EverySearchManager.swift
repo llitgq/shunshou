@@ -8,7 +8,7 @@ import Foundation
 final class EverySearchManager: ObservableObject {
     static let shared = EverySearchManager()
 
-    enum Phase: Equatable { case idle, building, ready }
+    enum Phase: Equatable { case idle, restoring, building, ready }
 
     @Published private(set) var phase: Phase = .idle
     @Published private(set) var progressText = ""
@@ -35,8 +35,9 @@ final class EverySearchManager: ObservableObject {
         rerunCurrentQuery()
     }
 
-    /// 结果排序（UI 可切）：名称=系统本地化标准序（Finder 同款），大小/修改时间=降序（找大/找新）
-    static func sorted(_ hits: [ESResult], by k: ESSortKey) -> [ESResult] {
+    /// 结果排序（UI 可切）：名称=系统本地化标准序（Finder 同款），大小/修改时间=降序（找大/找新）。
+    /// nonisolated：纯函数，es-bench 后台闭包也直接用
+    nonisolated static func sorted(_ hits: [ESResult], by k: ESSortKey) -> [ESResult] {
         switch k {
         case .name: return hits.sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
         case .size: return hits.sorted { $0.size > $1.size }
@@ -57,18 +58,25 @@ final class EverySearchManager: ObservableObject {
     private var pendingQuery = ""
     private var debounceItem: DispatchWorkItem?
     private let queryQueue = DispatchQueue(label: "shunshou.everysearch.query", qos: .userInteractive)
+    /// 当前 store 索引对应的 scope（"home"/"disk"）；nil=无索引。
+    /// setScope 靠它与 desired 比对结算排队，杜绝「界面显示新范围、索引还是旧范围」
+    private var builtScope: String?
+
+    private func currentScope() -> String { ConfigStore.shared.everySearchScopeRaw == "disk" ? "disk" : "home" }
 
     // ── 持久化：启动后台从磁盘恢复快照（M2：重启不再重扫盘）──
     /// app 启动时调：快照命中 → ~1s ready；未命中/损坏/scope 不符 → 保持 idle（首唤再全量建）。
     func startup() {
         guard ConfigStore.shared.everySearchOn, phase == .idle else { return }
-        let scope = ConfigStore.shared.everySearchScopeRaw == "disk" ? "disk" : "home"
-        phase = .building
+        let scope = currentScope()
+        phase = .restoring
         progressText = "正在恢复索引…"
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             let loaded = ESIndexPersistence.load(scope: scope)
             DispatchQueue.main.async { [weak self] in
-                guard let self, self.phase == .building else { return }   // 期间被 rebuild 等抢占则让位
+                // 期间 rebuild/setScope 已把 phase 挪走（.building/.idle）→ 恢复结果让位丢弃，
+                // 新构建自己会铺好索引（.restoring 与 .building 分离的意义所在）
+                guard let self, self.phase == .restoring else { return }
                 guard let l = loaded else {
                     self.phase = .idle
                     return
@@ -78,6 +86,7 @@ final class EverySearchManager: ObservableObject {
                                            childrenByParent: l.childrenByParent, rootPath: l.rootPath)
                 self.indexedCount = l.entries.count
                 self.phase = .ready
+                self.builtScope = scope
                 self.restoredFromDisk = true
                 self.indexSourceText = "快照恢复 " + Self.timeFmt.string(from: Date())
                 NSLog("[everysearch] 快照恢复就绪：%d 条", l.entries.count)
@@ -124,11 +133,13 @@ final class EverySearchManager: ObservableObject {
                                  want: ConfigStore.shared.everySearchHotKey) {
             EverySearchWindowController.shared.toggle()
         }
-        // M2：功能关闭 → 停监听；重新开启且索引就绪 → watch-first 重建（补上关闭期间的变更）
+        // M2：功能关闭 → 停监听 + 未竟的恢复/构建作废（否则后台完成会把 phase 顶回 ready）
         if ConfigStore.shared.everySearchOn {
             if phase == .ready, !ESFSWatcher.shared.isRunning { rebuild() }
         } else {
             ESFSWatcher.shared.stop()
+            builder?.cancel()
+            if phase == .restoring || phase == .building { phase = .idle }
         }
     }
 
@@ -148,11 +159,15 @@ final class EverySearchManager: ObservableObject {
         startBuild()
     }
 
-    /// 范围切换（浮窗底行 Menu）：换范围=重建
+    /// 范围切换（浮窗底行 Menu）：换范围=重建。
+    /// 全场景排队结算（阶段5）：旧版 building 时静默吞掉 → 配置已换、索引还是旧范围。
+    /// 现在恢复中（无法取消后台 load）→ 置 .building 让恢复结果让位；构建中 → 取消旧构建直接转新范围。
     func setScope(disk: Bool) {
         ConfigStore.shared.setEverySearchScope(disk ? "disk" : "home")
         scopeIsDisk = disk
-        guard phase != .building else { return }
+        guard builtScope != currentScope() else { return }   // 同范围重复切，不动
+        if phase == .restoring { phase = .building }         // 打断恢复：回调 guard .restoring 失败自动丢弃
+        builder?.cancel()
         startBuild()
     }
 
@@ -176,6 +191,7 @@ final class EverySearchManager: ObservableObject {
             self.store.install(entries: entries, childrenByParent: children, rootPath: path)
             self.indexedCount = entries.count
             self.phase = .ready
+            self.builtScope = path == "/" ? "disk" : "home"
             self.restoredFromDisk = false   // 全量重建后状态行显示「全量重建」来源
             self.indexSourceText = "全量重建 " + Self.timeFmt.string(from: Date())
             NSLog("[everysearch] 就绪：%d 条（文件 %d，无权限跳过 %d，跨卷拦 %d）",
@@ -207,7 +223,15 @@ final class EverySearchManager: ObservableObject {
         guard seq > querySeq else { return }
         querySeq = seq
         let trimmed = text.trimmingCharacters(in: .whitespaces)
-        guard !trimmed.isEmpty, phase == .ready else {
+        guard !trimmed.isEmpty else {
+            results = []
+            totalHits = 0
+            elapsedText = ""
+            return
+        }
+        // 索引空（首建/恢复中）→ 提示等待；重建期间旧索引仍在 store → 照常可搜（阶段6：
+        // 旧版卡 phase == .ready，重建期间查询被清空，索引越大重建窗口越久没得搜）
+        guard store.count > 0 else {
             results = []
             totalHits = 0
             elapsedText = ""

@@ -21,11 +21,14 @@ enum TextPicker {
     // ── A：AX 直读 ──
     private static func axSelectedText() -> String? {
         let sys = AXUIElementCreateSystemWide()
+        AXUIElementSetMessagingTimeout(sys, 0.25)   // 阶段3#10：per-element 不继承，防无响应 app 拖卡选区查询
         var foc: CFTypeRef?
         guard AXUIElementCopyAttributeValue(sys, kAXFocusedUIElementAttribute as CFString, &foc) == .success,
               let el = foc else { return nil }
+        let axEl = el as! AXUIElement
+        AXUIElementSetMessagingTimeout(axEl, 0.25)  // 焦点元素同款（后续读 SelectedText 打到目标 app）
         var val: CFTypeRef?
-        guard AXUIElementCopyAttributeValue(el as! AXUIElement, kAXSelectedTextAttribute as CFString, &val) == .success,
+        guard AXUIElementCopyAttributeValue(axEl, kAXSelectedTextAttribute as CFString, &val) == .success,
               let s = val as? String else { return nil }
         return s
     }

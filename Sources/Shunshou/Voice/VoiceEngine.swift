@@ -27,7 +27,9 @@ final class VoiceEngine: NSObject, ObservableObject {
     /// 识别用时（毫秒，设置页/卡片显示用）
     @Published private(set) var lastLatencyMs: Int = 0
 
-    private let recognizer = VoiceRecognizer()
+    /// nonisolated(unsafe)：引用跨 MainActor/asrQueue 两域是有意设计（sherpa C 推理不能占主线程），
+    /// VoiceRecognizer 内部自管线程安全；let 不可变引用，重绑不可能
+    nonisolated(unsafe) private let recognizer = VoiceRecognizer()
     private var audioEngine: AVAudioEngine?
     private var converter: AVAudioConverter?
     private var samples: [Float] = []

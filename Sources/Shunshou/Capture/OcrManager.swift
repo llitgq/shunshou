@@ -88,7 +88,9 @@ final class OcrManager: ObservableObject {
         SupportNudge.track()   // 支持提醒活跃度打点（真实执行提字/翻译）
         Task { @MainActor in
             guard let img = await ScreenshotManager.captureImage(appKitRect: appKitRect) else {
-                NSLog("[shunshou] 提字截屏失败"); return
+                SoundFX.play("Basso")   // 失败有声反馈（阶段3#15）：此前静默 return，按了热键没反应像没按到
+                Log.e("提字截屏失败（captureImage 返回空）")
+                return
             }
             OcrResultPanel.shared.show(lines: nil, running: true)
             let lines = await OcrService.recognize(image: img)

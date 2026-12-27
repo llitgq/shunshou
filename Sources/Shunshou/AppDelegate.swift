@@ -24,19 +24,42 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         if EverySearchManager.handleDebugLaunchArgs() { return }
         if EverySearchManager.handleWatchAcceptance() { return }
 
-        // 单实例保护：已有自己在跑的实例直接退出（否则双开=状态栏双 logo，
-        // 点击命中哪个全看系统心情——2026-11-15 用户实测两 logo 根因）
+        // 单实例保护（阶段3#11 改造）：两道闸
+        // ① 判据= bundleId 精确匹配（com.llitgq.shunshou，TCC 授权绑它）；localizedName
+        //    集合只对「自己也不是正式包」的实例生效——防改名 app 撞名误杀
+        // ② BSD lockf 内核锁（per-user 临时目录）：进程死锁自动释放、无陈锁问题，
+        //    挡住改名副本双开 + 登录项/手动同秒启动竞态（文件锁 O_EXCL 做不到后两点）
         let me = ProcessInfo.processInfo.processIdentifier
         let names: Set<String> = ["Shunshou", "顺手"]
+        let myBundle = Bundle.main.bundleIdentifier
         if let other = NSWorkspace.shared.runningApplications.first(where: {
-            guard let n = $0.localizedName, names.contains(n) else { return false }
-            return $0.processIdentifier != me
+            if $0.processIdentifier == me { return false }
+            if $0.bundleIdentifier == "com.llitgq.shunshou" { return true }
+            guard let n = $0.localizedName, names.contains(n), myBundle != "com.llitgq.shunshou" else { return false }
+            return true
         }) {
-            NSLog("[shunshou] 已有实例在跑 pid=%d，本实例（pid=%d）退出", other.processIdentifier, me)
+            NSLog("[shunshou] 已有实例在跑 pid=%d（bundleId/名字匹配），本实例（pid=%d）退出", other.processIdentifier, me)
             exit(0)
+        }
+        let lockPath = NSTemporaryDirectory() + "shunshou-single-instance.lock"
+        let lockFd = open(lockPath, O_CREAT | O_RDWR, 0o644)
+        if lockFd >= 0 {
+            if lockf(lockFd, F_TLOCK, 0) != 0 {
+                var holder = "?"
+                holder = (try? String(contentsOfFile: lockPath, encoding: .utf8))?.trimmingCharacters(in: .whitespacesAndNewlines) ?? "?"
+                NSLog("[shunshou] 单实例锁被占（持有者 pid=%@），本实例（pid=%d）退出", holder, me)
+                exit(0)
+            }
+            try? "\(me)".write(toFile: lockPath, atomically: true, encoding: .utf8)   // 留 pid 便于排查
+            // lockFd 故意不关：锁随进程生命周期，退出即释放
+        } else {
+            Log.w("单实例锁文件打不开（\(lockPath)），仅靠 bundleId/名字匹配运行")
         }
 
         Self.instance = self
+        // 启动摘要（阶段 2 可观测性）：排查时先确认「哪份构建、权限状态」
+        Log.i("启动 v\(Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "dev") 辅助功能=\(Engine.shared.authorized ? "已授权" : "未授权(保持安静)")")
+        ConfigStore.shared.migrateCredentialsToKeychain()   // 存量明文密钥→Keychain 一次性迁移（阶段3#14）
         installEditMenu()
         Engine.shared.refreshAuth()
         SupportNudge.startMonitor()   // 支持提醒路由：每 30 分钟查一次是否到弹出条件
@@ -75,6 +98,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         // 快照缺失保持懒加载语义，首唤才全量建；不含权限依赖）
         EverySearchManager.shared.refresh()
         EverySearchManager.shared.startup()
+        // 内存水位看门狗（阶段6）：footprint 超 200MB → 空闲语音模型提前释放
+        Self.startMemoryWatchdog()
         // 长截图自测入口（仅 --scrolltest 启动参数时生效）
         ScrollShotManager.handleDebugLaunchArgs()
 
@@ -108,9 +133,38 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         splash?.begin()
     }
 
-    /// 退出前同步写盘 EverySearch 索引（带最新 FSEvents 位置；~0.6s 在退出预算内）
+    /// 退出前同步写盘：EverySearch 索引（带最新 FSEvents 位置）+ 配置防抖兜底（阶段5）
     func applicationWillTerminate(_ notification: Notification) {
         EverySearchManager.shared.flushOnQuit()
+        ConfigStore.shared.flush()
+    }
+
+    // ── 内存水位看门狗（阶段6）──
+    // 60s 一次 task_vm_info footprint；超 200MB 且语音模型常驻空闲 → 提前释放（最大可释放单项，
+    // 精准档 740MB 曾把 16GB 机器推到 swap；正常空闲释放策略不变，水位只是提前触发的保险）。
+    static func startMemoryWatchdog() {
+        Timer.scheduledTimer(withTimeInterval: 60, repeats: true) { _ in
+            Task { @MainActor in
+                guard let mb = Self.footprintMB(), mb > 200 else { return }
+                if VoiceEngine.shared.phase == .loaded {
+                    VoiceEngine.shared.releaseModel()
+                    Log.w("内存水位 \(Int(mb))MB 超 200MB → 空闲语音模型已释放")
+                }
+            }
+        }
+    }
+
+    /// 进程物理占用（phys_footprint，与「内存」活动监视器同口径）
+    nonisolated private static func footprintMB() -> Double? {
+        var info = task_vm_info_data_t()
+        var count = mach_msg_type_number_t(MemoryLayout<task_vm_info_data_t>.size / MemoryLayout<natural_t>.size)
+        let kr = withUnsafeMutablePointer(to: &info) {
+            $0.withMemoryRebound(to: integer_t.self, capacity: Int(count)) {
+                task_info(mach_task_self_, task_flavor_t(TASK_VM_INFO), $0, &count)
+            }
+        }
+        guard kr == KERN_SUCCESS else { return nil }
+        return Double(info.phys_footprint) / 1_000_000
     }
 
     /// 状态栏 logo 锚点（AppKit 全局坐标 + 所在屏）：提字浮窗靠它挂在 logo 正下方

@@ -26,6 +26,8 @@ final class ESFSWatcher {
     private var persistItem: DispatchWorkItem?
     private var watchingRoot = ""
     private let diffQueue = DispatchQueue(label: "shunshou.everysearch.watch", qos: .userInitiated)
+    private var wakeObserver: (any NSObjectProtocol)?
+    private var watchdog: Timer?
 
     var isRunning: Bool { stream != nil }
 
@@ -34,6 +36,7 @@ final class ESFSWatcher {
         stop()
         watchingRoot = rootPath
         lastEventId = since
+        armHealthChecks()
         // dirtyPaths 故意不清：watch-first（startBuild 先挂流再扫盘）与 rearm drain
         // 都靠它保留构建/重建窗口累积的变更；陈旧路径 diff 对账后自然失效
         var ctx = FSEventStreamContext(
@@ -80,14 +83,49 @@ final class ESFSWatcher {
     }
 
     func stop() {
-        guard let st = stream else { return }
+        guard let st = stream else {
+            // stream 已空也要收掉健康检查（stop 在本类里兼作「彻底停」语义）
+            disarmHealthChecks()
+            return
+        }
         FSEventStreamStop(st)
         FSEventStreamInvalidate(st)
         FSEventStreamRelease(st)
         stream = nil
+        disarmHealthChecks()
         flushItem?.cancel()
         persistItem?.cancel()
         NSLog("[everysearch-watch] 停止（%@）", watchingRoot)
+    }
+
+    // ── 健康检查（阶段5）：睡眠唤醒是 FSEvents 静默失效高发场景 ──
+    // 唤醒 → 以 lastEventId 续传重挂（断点后的事件回放，无盲区）。
+    // 远端「静默死流」无法无侵入检测（FSEvents 无 ping/pong，探针文件会污染监听根）——
+    // watchdog 只查本地一致性：索引就绪但流没挂上（create/start 失败后 manager 已 ready 的裸奔态）→ 补挂。
+    private func armHealthChecks() {
+        disarmHealthChecks()
+        wakeObserver = NSWorkspace.shared.notificationCenter.addObserver(
+            forName: NSWorkspace.didWakeNotification, object: nil, queue: .main) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                guard let self, self.stream != nil else { return }
+                NSLog("[everysearch-watch] 系统唤醒 → 续传重挂（since=%llu）", self.lastEventId)
+                self.start(rootPath: self.watchingRoot, since: self.lastEventId)   // start 内部先停旧流
+            }
+        }
+        watchdog = Timer.scheduledTimer(withTimeInterval: 30, repeats: true) { [weak self] _ in
+            Task { @MainActor [weak self] in self?.healthCheck() }
+        }
+    }
+
+    private func disarmHealthChecks() {
+        if let o = wakeObserver { NSWorkspace.shared.notificationCenter.removeObserver(o); wakeObserver = nil }
+        watchdog?.invalidate(); watchdog = nil
+    }
+
+    private func healthCheck() {
+        guard EverySearchManager.shared.phase == .ready, !isRunning else { return }
+        NSLog("[everysearch-watch] 健康检查：索引就绪但监听未挂 → 补挂（since=%llu）", lastEventId)
+        start(rootPath: watchingRoot.isEmpty ? NSHomeDirectory() : watchingRoot, since: lastEventId)
     }
 
     /// 全量重建安装完成后由 Manager 调：以 SinceNow 重挂监听，并 drain 扫描窗口累积的变更

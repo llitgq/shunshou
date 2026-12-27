@@ -175,8 +175,24 @@ struct AboutView: View {
             .padding(.horizontal, 22)
             .padding(.top, 18)
 
-            // 咖啡按钮:居中、宽度自适应;动作未配置则隐藏(空则不显示)
-            Group {
+            // 点赞 + 咖啡:并列一行(2026-12-24 用户定稿。原版咖啡单按钮居中、点赞藏在
+            // 支持窗二级页,用户视角即「点赞不见了」——此缺陷在素材库正本同在,两处同步修)。
+            // 空则不显示规则保持:无 projectURL 隐点赞,无 coffeeAction 隐咖啡。
+            HStack(spacing: 10) {
+                if config.projectURL != nil {
+                    Button {
+                        if let u = config.projectURL { NSWorkspace.shared.open(u) }
+                    } label: {
+                        HStack(spacing: 6) {
+                            Image(systemName: "star.fill").font(.system(size: 11))
+                            Text("给本项目点个赞").font(.system(size: 12.5, weight: .semibold))
+                        }
+                        .foregroundStyle(.primary.opacity(0.75))
+                        .padding(.horizontal, 18).padding(.vertical, 7)
+                        .background(Capsule().fill(Color.primary.opacity(0.07)))
+                    }
+                    .buttonStyle(.plain)
+                }
                 if let action = config.coffeeAction {
                     Button {
                         action()
@@ -192,19 +208,24 @@ struct AboutView: View {
                                 radius: 5, y: 2)
                     }
                     .buttonStyle(.plain)
-                    .padding(.top, 13)
                 }
             }
             .frame(maxWidth: .infinity)
+            .padding(.top, 13)
 
             Spacer().frame(height: 14)
         }
     }
 
-    /// logo:缓存 iconPng(静态版)优先,兜底 config.fallbackLogo
+    /// logo:优先「当前软件自家仓库」的缓存 iconPng(按 config.projectURL 匹配仓库 url)。
+    /// 2026-12-24 修:原逻辑取 projects.first——列表按推送时间排,任何仓库一推送就顶掉
+    /// 自家 logo(顺手关于页挂 feiqx logo 的根因,素材库正本同缺陷,两处同步修)。
+    /// 匹配不到自家条目时兜底 config.fallbackLogo(Bundle 图标)。
     @ViewBuilder
     private var logoView: some View {
-        if let img = cachedImage(from: result?.projects.first?.iconPng) {
+        let me = config.projectURL?.absoluteString.lowercased()
+        let own = result?.projects.first { me != nil && $0.url.lowercased() == me }
+        if let img = cachedImage(from: own?.iconPng) {
             Image(nsImage: img).resizable().scaledToFill()
         } else if let fallback = config.fallbackLogo {
             Image(nsImage: fallback).resizable().scaledToFill()

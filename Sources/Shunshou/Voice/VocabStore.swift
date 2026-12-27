@@ -33,9 +33,21 @@ final class VocabStore {
             .appendingPathComponent("Shunshou", isDirectory: true)
         try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         url = dir.appendingPathComponent("voice-vocab.json")
-        if let data = try? Data(contentsOf: url),
-           let d = try? JSONDecoder().decode(VocabData.self, from: data) {
-            entries = d.entries
+        if let data = try? Data(contentsOf: url) {
+            if let d = try? JSONDecoder().decode(VocabData.self, from: data) {
+                entries = d.entries
+            } else {
+                // 读自愈（阶段 2，与 Config 同款）：词表是用户训练数据，损坏先留档再回空表，
+                // 绝不静默覆盖——下一次 save() 就会把原文件抹掉，留档是唯一的抢救机会。
+                let f = DateFormatter()
+                f.dateFormat = "yyyy-MM-dd-HHmmss"
+                let archive = dir.appendingPathComponent("voice-vocab.json.corrupt-\(f.string(from: Date()))")
+                if (try? FileManager.default.moveItem(at: url, to: archive)) != nil {
+                    Log.e("voice-vocab.json 损坏（decode 失败），已留档 \(archive.lastPathComponent)，词表本次落空表")
+                } else {
+                    Log.e("voice-vocab.json 损坏（decode 失败）且留档失败，词表本次落空表")
+                }
+            }
         }
     }
 

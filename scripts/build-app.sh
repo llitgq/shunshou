@@ -5,8 +5,8 @@
 set -e
 cd "$(dirname "$0")/.."
 
-VERSION="0.8.1"
-BUILD="26"
+VERSION="0.8.2"
+BUILD="27"
 BUNDLE_ID="com.llitgq.shunshou"
 EXTRA="dot"   # 黑金底+右上角绿点（2026-11-15 用户拍板定稿，防下次打包忘带参数丢绿点）
 DO_DMG=0
@@ -35,9 +35,12 @@ rm -rf "$APP"
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
 cp .build/release/Shunshou "$APP/Contents/MacOS/Shunshou"
 cp build/AppIcon.icns "$APP/Contents/Resources/AppIcon.icns"
-# 作者头像（关于窗展示；文件缺失则跳过，关于窗显示 LL 占位圆）
+# 作者头像（关于窗/启动页展示）：优先本机个人文件，缺失回退项目 assets/（2026-12-24 补：
+# ~/.claudeFile/avatar-llitgq.png 已不存在，导致打包无头像、启动页灰占位圆）
 if [[ -f ~/.claudeFile/avatar-llitgq.png ]]; then
   cp ~/.claudeFile/avatar-llitgq.png "$APP/Contents/Resources/avatar.png"
+elif [[ -f "assets/avatar.png" ]]; then
+  cp "assets/avatar.png" "$APP/Contents/Resources/avatar.png"
 fi
 # 收款码（支持作者窗）
 for qr in support-wechat support-alipay; do
@@ -73,12 +76,11 @@ PLIST
 # zh 资源夹占位（本地化框架需要时再补）
 mkdir -p "$APP/Contents/Resources/zh_CN.lproj"
 
-# 正式签名（Apple Development，2026-12-20 用户拍板换掉 ad-hoc）：签名身份稳定，
-# TCC 授权（辅助功能/屏幕录制/麦克风）跨版本保留，不再每次重打包都要求重新授权。
-# 要求 bundle ID 不变 + 每次都用同一张证书签；证书过期后从 Apple 刷新（Team ID 不变，授权仍保留）。
-echo "── ④ 签名（Apple Development）──"
-IDENTITY="Apple Development: llitq@foxmail.com (ULS84R6JHW)"
-codesign --force --deep --sign "$IDENTITY" "$APP" 2>&1 | grep -v "^$" || true
+# ad-hoc 签名（2026-12-24 用户拍板改回，与 /Applications 正式版同链）：不依赖任何证书，
+# TCC 授权（辅助功能/屏幕录制/麦克风）沿用老版记录，历次升级均保留。
+# 前提：bundle ID 必须不变（com.llitgq.shunshou）。
+echo "── ④ 签名（ad-hoc，同正式版）──"
+codesign --force --deep --sign - "$APP" 2>&1 | grep -v "^$" || true
 codesign --verify --deep "$APP" && echo "签名校验通过"
 
 echo "── ④ 验证 ──"

@@ -191,8 +191,14 @@ final class FreezeEditor {
             sp.nameFieldStringValue = "顺手截图-\(df.string(from: Date())).png"
             sp.begin { resp in
                 guard resp == .OK, let url = sp.url else { return }
-                try? AnnotationRenderer.pngData(img)?.write(to: url)
-                SoundFX.play("Glass")   // 截图另存完成
+                // 写盘失败有声反馈（阶段6）：try? 静默失败 = 用户以为存好了其实没有
+                if let data = AnnotationRenderer.pngData(img),
+                   (try? data.write(to: url, options: .atomic)) != nil {
+                    SoundFX.play("Glass")   // 截图另存完成
+                } else {
+                    SoundFX.play("Basso")
+                    Log.e("截图另存失败：\(url.path)（磁盘满/权限？）")
+                }
             }
         }
     }

@@ -18,6 +18,7 @@ enum TextInserter {
     static func insert(_ text: String) -> String? {
         guard !text.isEmpty else { return nil }
         let sys = AXUIElementCreateSystemWide()
+        AXUIElementSetMessagingTimeout(sys, 0.25)   // 阶段3#10：per-element 不继承，防无响应 app 拖卡注入
         var el: CFTypeRef?
         let focusErr = AXUIElementCopyAttributeValue(sys, kAXFocusedUIElementAttribute as CFString, &el)
         if focusErr == .success, let focused = el {
@@ -40,6 +41,7 @@ enum TextInserter {
                 return injectInto(focused, text: text)
             }
             let app = AXUIElementCreateApplication(pid)
+            AXUIElementSetMessagingTimeout(app, 0.25)   // 阶段3#10
             var appFocus: CFTypeRef?
             if AXUIElementCopyAttributeValue(app, kAXFocusedUIElementAttribute as CFString, &appFocus) == .success,
                let focused = appFocus {
@@ -54,6 +56,7 @@ enum TextInserter {
     /// 拿到焦点元素后的注入原路径（读现值→追加→写回；读不到 value=光标不在输入框）
     private static func injectInto(_ focused: CFTypeRef, text: String) -> String? {
         let axEl = focused as! AXUIElement
+        AXUIElementSetMessagingTimeout(axEl, 0.25)   // 阶段3#10：覆盖后续读 value/写回/光标查询
         let bid = NSWorkspace.shared.frontmostApplication?.bundleIdentifier ?? "?"
         var val: CFTypeRef?
         let readErr = AXUIElementCopyAttributeValue(axEl, kAXValueAttribute as CFString, &val)
@@ -77,6 +80,7 @@ enum TextInserter {
     /// 树只有 19 个原生元素、网页内容全藏，反复 AX 查询锤过才肯发布）
     private static func wakeA11yTree(pid: pid_t) {
         let app = AXUIElementCreateApplication(pid)
+        AXUIElementSetMessagingTimeout(app, 0.25)   // 阶段3#10：敲不醒 0.25s 快速放弃，落剪贴板兜底
         var tmp: CFTypeRef?
         AXUIElementCopyAttributeValue(app, "AXManualAccessibility" as CFString, &tmp)   // 读也是敲门
         AXUIElementSetAttributeValue(app, "AXManualAccessibility" as CFString, kCFBooleanTrue)
@@ -84,6 +88,7 @@ enum TextInserter {
         guard AXUIElementCopyAttributeValue(app, kAXWindowsAttribute as CFString, &wins) == .success,
               let warr = wins as? [AXUIElement] else { return }
         for w in warr.prefix(2) {
+            AXUIElementSetMessagingTimeout(w, 0.25)   // 阶段3#10
             var kids: CFTypeRef?
             guard AXUIElementCopyAttributeValue(w, kAXChildrenAttribute as CFString, &kids) == .success,
                   let karr = kids as? [AXUIElement] else { continue }

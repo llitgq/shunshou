@@ -55,6 +55,7 @@ struct AppConfig: Codable {
     var textTranslateHotKey: HotKeyConfig? = .optD  // 划词翻译快捷键（缺省 ⌥D）
     var textTranslateNearMouse: Bool? = true        // 划词结果浮窗位置：true=鼠标附近 / false=状态栏 logo 下方
     var clipboardHotKey: HotKeyConfig? = .cmdShiftV   // 剪贴板历史快捷键（缺省 ⌘⇧V）
+    var clipboardSensitiveFilter: Bool? = true        // 敏感内容不记入剪贴板历史（私钥/token/终端来源；默认开，设置页可关）
 
     var translateEngine: String? = nil   // 旧单选字段，兼容旧 json；新逻辑看 translateServices
     var translateServices: [String: Bool]? = nil   // 服务启用表（nil=全默认：系统翻译启用）
@@ -108,18 +109,37 @@ final class ConfigStore {
         try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         url = dir.appendingPathComponent("config.json")
 
-        if let data = try? Data(contentsOf: url),
-           let decoded = try? JSONDecoder().decode(AppConfig.self, from: data) {
-            cfg = decoded
-            migrateVoiceRelease()
+        if let data = try? Data(contentsOf: url) {
+            if let decoded = try? JSONDecoder().decode(AppConfig.self, from: data) {
+                cfg = decoded
+                migrateVoiceRelease()
+            } else {
+                // 读自愈（阶段 2）：文件存在但 decode 失败（外部工具改坏/磁盘问题）——
+                // 先留档再回默认值，绝不静默覆盖用户配置，事后可抢救对比。
+                let stamp = Self.stamp()
+                let archive = dir.appendingPathComponent("config.json.corrupt-\(stamp)")
+                if (try? FileManager.default.moveItem(at: url, to: archive)) != nil {
+                    Log.e("config.json 损坏（decode 失败），已留档 \(archive.lastPathComponent)，本次启动落默认配置")
+                } else {
+                    Log.e("config.json 损坏（decode 失败）且留档失败，本次启动落默认配置")
+                }
+                cfg = AppConfig()
+            }
         } else if let migrated = ConfigStore.migrateHammerspoon() {
             cfg = migrated
             migrateVoiceRelease()
             save()
-            NSLog("[shunshou] 已迁移 Hammerspoon 版白名单：%d 个应用", migrated.apps.count)
+            Log.i("已迁移 Hammerspoon 版白名单：\(migrated.apps.count) 个应用")
         } else {
-            cfg = AppConfig()
+            cfg = AppConfig()   // 首次启动，无配置文件
         }
+    }
+
+    /// 留档时间戳：config.json.corrupt-2026-12-24-093000
+    private static func stamp() -> String {
+        let f = DateFormatter()
+        f.dateFormat = "yyyy-MM-dd-HHmmss"
+        return f.string(from: Date())
     }
 
     /// 一次性迁移（2026-11-16）：老配置里固化的是旧默认 0（永不释放）——精准模型 740MB
@@ -138,12 +158,62 @@ final class ConfigStore {
         return decoded
     }
 
+    /// 写盘失败脏标记：true = 上次落盘失败，本次落盘同时是补写。
+    /// 只在写盘 queue 线程读写（阶段5 收敛：此前调用线程读+queue 写，跨线程）。
+    private var dirty = false
+    /// 防抖标记：主线程独占（save/flush 都在主线程调）
+    private var savePending = false
+
+    /// 落盘防抖（阶段5）：设置页连点开关/拖滑块时每次 save 全量写盘 → 0.5s 窗口内合并成一次。
+    /// 快照在落盘时刻才取（全量、必是最新），窗口内任何后续变更天然并入同一次写入。
     func save() {
+        guard !savePending else { return }   // 已排程：后续变更由那次写入一并落盘
+        savePending = true
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { [weak self] in
+            guard let self else { return }
+            self.savePending = false
+            self.writeToDisk()
+        }
+    }
+
+    /// 同步落盘兜底（applicationWillTerminate 调）：防抖窗口内退出不丢最后一笔变更。
+    /// 写盘 queue 是异步的，terminate 后可能来不及跑 → 这里同步写。重复写无害（全量幂等）。
+    func flush() {
+        savePending = false
+        writeToDisk()
+    }
+
+    /// 快照在主线程取（cfg 契约：主线程写），写盘在串行 queue；调用线程任意。
+    private func writeToDisk() {
         let snapshot = cfg
         let target = url
         queue.async {
-            if let data = try? JSONEncoder().encode(snapshot) {
-                try? data.write(to: target, options: .atomic)
+            // 写自愈（阶段 2）：写失败留痕 + 重试一次；仍失败置脏，下次落盘全量补写
+            // （每次都是全量快照，天然幂等，补写无一致性风险）
+            guard let data = try? JSONEncoder().encode(snapshot) else {
+                Log.e("config encode 失败（异常：数据不可序列化），本次变更未落盘")
+                return   // 数据本身坏，重写无意义，不置脏
+            }
+            let wasDirty = self.dirty   // dirty 只在 queue 线程读写
+            do {
+                try data.write(to: target, options: .atomic)
+                // 600 权限（阶段3#14）：配置文件只归当前用户（含热键/黑名单等偏好，不给同组/他人读）
+                try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: target.path)
+                if wasDirty {
+                    Log.w("config 已补写成功（此前一次落盘失败）")
+                    self.dirty = false
+                }
+            } catch {
+                Log.e("config 写盘失败：\(error.localizedDescription)，重试一次")
+                do {
+                    try data.write(to: target, options: .atomic)
+                    try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: target.path)
+                    if wasDirty { self.dirty = false }
+                    Log.w("config 重试落盘成功")
+                } catch {
+                    self.dirty = true
+                    Log.e("config 重试仍失败：\(error.localizedDescription)（磁盘满/权限？），已置脏标记，待下次保存补写——重启前配置只存在于内存")
+                }
             }
         }
     }
@@ -238,6 +308,10 @@ final class ConfigStore {
     var clipboardHotKey: HotKeyConfig { cfg.clipboardHotKey ?? .cmdShiftV }
     func setClipboardHotKey(_ hk: HotKeyConfig) {
         cfg.clipboardHotKey = hk; save()
+    }
+    var clipboardSensitiveFilterOn: Bool { cfg.clipboardSensitiveFilter ?? true }
+    func setClipboardSensitiveFilter(_ on: Bool) {
+        cfg.clipboardSensitiveFilter = on; save()
     }
 
     // ── 翻译服务列表（Bob 式：多服务启停，生效=顺序第一个启用者）──
@@ -352,30 +426,116 @@ final class ConfigStore {
     }
     /// 新规则 id：现有最大 id + 1（删中间规则不挪别人的 id）
     var nextRuleID: Int { (cfg.launchRules?.map(\.id).max() ?? 0) + 1 }
-    var baiduAppID: String { cfg.baiduAppID ?? "" }
-    var baiduKey: String { cfg.baiduKey ?? "" }
+    // ── 翻译凭据（阶段3#14 迁 Keychain）──
+    // getter 先 Keychain、miss 再读旧 cfg 字段（迁移没跑/失败时兼容旧配置）；
+    // setter 写 Keychain + 清 cfg 字段（config.json 从此不再新增密钥）。
+    // AppConfig 里 7 个密钥字段保留仅作迁移源，不再写入。
+    private static let credentialAccounts = [
+        "baiduAppID", "baiduKey", "tencentSecretId", "tencentSecretKey",
+        "volcAccessKey", "volcSecretKey", "zhipuApiKey",
+    ]
+
+    private func credential(_ account: String) -> String? {
+        if let v = KeychainStore.get(account), !v.isEmpty { return v }
+        return legacyCredential(account)
+    }
+
+    private func legacyCredential(_ account: String) -> String? {
+        switch account {
+        case "baiduAppID": return cfg.baiduAppID
+        case "baiduKey": return cfg.baiduKey
+        case "tencentSecretId": return cfg.tencentSecretId
+        case "tencentSecretKey": return cfg.tencentSecretKey
+        case "volcAccessKey": return cfg.volcAccessKey
+        case "volcSecretKey": return cfg.volcSecretKey
+        case "zhipuApiKey": return cfg.zhipuApiKey
+        default: return nil
+        }
+    }
+
+    private func clearLegacyCredential(_ account: String) {
+        switch account {
+        case "baiduAppID": cfg.baiduAppID = nil
+        case "baiduKey": cfg.baiduKey = nil
+        case "tencentSecretId": cfg.tencentSecretId = nil
+        case "tencentSecretKey": cfg.tencentSecretKey = nil
+        case "volcAccessKey": cfg.volcAccessKey = nil
+        case "volcSecretKey": cfg.volcSecretKey = nil
+        case "zhipuApiKey": cfg.zhipuApiKey = nil
+        default: break
+        }
+    }
+
+    /// 存量明文密钥 → Keychain 一次性迁移（AppDelegate 启动时调）。
+    /// Keychain 写失败则保留原字段不动（下次启动再迁），不丢数据。
+    func migrateCredentialsToKeychain() {
+        var moved = 0, cleaned = 0
+        for account in Self.credentialAccounts {
+            let inChain = !(KeychainStore.get(account) ?? "").isEmpty
+            let legacy = legacyCredential(account) ?? ""
+            if inChain {
+                if !legacy.isEmpty { clearLegacyCredential(account); cleaned += 1 }   // Keychain 是源，清残留
+            } else if !legacy.isEmpty {
+                guard KeychainStore.set(account, value: legacy) else {
+                    Log.e("凭据 \(account) 迁移 Keychain 失败，暂留 config.json（下次启动重试）")
+                    continue
+                }
+                clearLegacyCredential(account)
+                moved += 1
+            }
+        }
+        if moved > 0 {
+            save()
+            Log.i("翻译凭据已迁 Keychain（\(moved) 项），config.json 不再存密钥")
+        } else if cleaned > 0 {
+            save()
+        }
+    }
+
+    var baiduAppID: String { credential("baiduAppID") ?? "" }
+    var baiduKey: String { credential("baiduKey") ?? "" }
     func setBaidu(appID: String? = nil, key: String? = nil) {
-        if let appID { cfg.baiduAppID = appID }
-        if let key { cfg.baiduKey = key }
-        save()
+        if let appID { writeCredential("baiduAppID", value: appID) }
+        if let key { writeCredential("baiduKey", value: key) }
     }
-    var tencentSecretId: String { cfg.tencentSecretId ?? "" }
-    var tencentSecretKey: String { cfg.tencentSecretKey ?? "" }
+    var tencentSecretId: String { credential("tencentSecretId") ?? "" }
+    var tencentSecretKey: String { credential("tencentSecretKey") ?? "" }
     func setTencent(secretId: String? = nil, secretKey: String? = nil) {
-        if let secretId { cfg.tencentSecretId = secretId }
-        if let secretKey { cfg.tencentSecretKey = secretKey }
-        save()
+        if let secretId { writeCredential("tencentSecretId", value: secretId) }
+        if let secretKey { writeCredential("tencentSecretKey", value: secretKey) }
     }
-    var volcAccessKey: String { cfg.volcAccessKey ?? "" }
-    var volcSecretKey: String { cfg.volcSecretKey ?? "" }
+    var volcAccessKey: String { credential("volcAccessKey") ?? "" }
+    var volcSecretKey: String { credential("volcSecretKey") ?? "" }
     func setVolc(accessKey: String? = nil, secretKey: String? = nil) {
-        if let accessKey { cfg.volcAccessKey = accessKey }
-        if let secretKey { cfg.volcSecretKey = secretKey }
-        save()
+        if let accessKey { writeCredential("volcAccessKey", value: accessKey) }
+        if let secretKey { writeCredential("volcSecretKey", value: secretKey) }
     }
-    var zhipuApiKey: String { cfg.zhipuApiKey ?? "" }
+    var zhipuApiKey: String { credential("zhipuApiKey") ?? "" }
     func setZhipu(key: String) {
-        cfg.zhipuApiKey = key
+        writeCredential("zhipuApiKey", value: key)
+    }
+
+    /// 凭据写入：非空写 Keychain、空删 Keychain；都清 cfg 旧字段（不再回落明文）。
+    /// Keychain 写失败 → 保留 legacy 字段兜底（宁明文勿丢失），下次保存重试。
+    private func writeCredential(_ account: String, value: String) {
+        if value.isEmpty {
+            KeychainStore.delete(account)
+        } else if !KeychainStore.set(account, value: value) {
+            Log.e("凭据 \(account) 写 Keychain 失败，暂留 config.json 兜底")
+            switch account {   // 写失败才落回 legacy 字段
+            case "baiduAppID": cfg.baiduAppID = value
+            case "baiduKey": cfg.baiduKey = value
+            case "tencentSecretId": cfg.tencentSecretId = value
+            case "tencentSecretKey": cfg.tencentSecretKey = value
+            case "volcAccessKey": cfg.volcAccessKey = value
+            case "volcSecretKey": cfg.volcSecretKey = value
+            case "zhipuApiKey": cfg.zhipuApiKey = value
+            default: break
+            }
+            save()
+            return
+        }
+        clearLegacyCredential(account)
         save()
     }
     /// OCR 翻译目标语言偏好（跨次记忆）

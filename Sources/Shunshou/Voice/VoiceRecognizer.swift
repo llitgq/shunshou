@@ -26,6 +26,13 @@ final class VoiceRecognizer {
     func load(asrModel: String, tokens: String, punctModel: String?, kind: ModelKind = .senseVoice) throws {
         try stateQueue.sync {
             releaseLocked()
+            // 雷点修复（阶段3#4）：模型残缺/截断时 sherpa-onnx C 库内部直接 exit(-1)
+            // 杀掉整个进程（nm 取证 _exit 符号），guard let 挡不住——必须在进 C 层前拦。
+            // 阈值故意保守（远低于真实体积）：拦残缺/空文件，不误伤合法模型。
+            // 「下载中断的截断归档」由 ModelDownloader 侧保证（解压完整才落盘）。
+            try Self.validateModelFile(asrModel, minBytes: 10 << 20, what: "识别模型")
+            try Self.validateModelFile(tokens, minBytes: 1024, what: "tokens")
+            if let pm = punctModel { try Self.validateModelFile(pm, minBytes: 1 << 20, what: "标点模型") }
             let modelC = strdup(asrModel)
         let tokensC = strdup(tokens)
         let langC = strdup("zh")
@@ -72,6 +79,15 @@ final class VoiceRecognizer {
             }
         }
         NSLog("[shunshou] 语音识别器已加载（punct=\(punct != nil ? "y" : "n")）")
+        }
+    }
+
+    /// C 层前置校验：文件存在且非明显截断（下载中断残留的典型形态是远小于正常体积）
+    private static func validateModelFile(_ path: String, minBytes: Int, what: String) throws {
+        let attrs = try? FileManager.default.attributesOfItem(atPath: path)
+        let size = (attrs?[.size] as? Int) ?? 0
+        guard size >= minBytes else {
+            throw VoiceError.loadFailed("\(what)缺失或残缺（\(URL(fileURLWithPath: path).lastPathComponent)，\(size) 字节）——请到设置→语音重新下载模型")
         }
     }
 

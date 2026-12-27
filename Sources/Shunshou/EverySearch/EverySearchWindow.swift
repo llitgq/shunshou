@@ -137,8 +137,9 @@ struct EverySearchView: View {
     }
 
     @ViewBuilder private var content: some View {
-        if mgr.phase == .building {
-            // 构建中：输入照常可用，结果区显示进度（不阻塞打字）
+        if (mgr.phase == .building || mgr.phase == .restoring) && mgr.indexedCount == 0 {
+            // 首建/恢复中（真没东西可搜）：输入照常可用，结果区显示进度（不阻塞打字）。
+            // 重建期间旧索引还在（indexedCount > 0）→ 走下方结果视图照常搜（阶段6 旧快照可搜）
             VStack(spacing: 10) {
                 ProgressView()
                     .controlSize(.regular)
@@ -237,9 +238,16 @@ struct EverySearchView: View {
                 Text("\(mgr.totalHits) 条 · \(mgr.elapsedText)")
                     .font(.system(size: 11)).foregroundStyle(.white.opacity(0.4))
             }
-            Text("索引 \(mgr.indexedCount)\(mgr.indexSourceText.isEmpty ? "" : " · " + mgr.indexSourceText)")
-                .font(.system(size: 11)).foregroundStyle(.white.opacity(0.3))
-                .lineLimit(1)
+            if mgr.phase == .building || mgr.phase == .restoring {
+                // 重建/恢复进行中（有旧索引可搜时进度走这里，不打断结果区）
+                Text(mgr.progressText.isEmpty ? "索引重建中，结果为旧索引…" : mgr.progressText)
+                    .font(.system(size: 11)).foregroundStyle(.orange.opacity(0.75))
+                    .lineLimit(1)
+            } else {
+                Text("索引 \(mgr.indexedCount)\(mgr.indexSourceText.isEmpty ? "" : " · " + mgr.indexSourceText)")
+                    .font(.system(size: 11)).foregroundStyle(.white.opacity(0.3))
+                    .lineLimit(1)
+            }
             Spacer()
             // 排序（M2）：名称=本地化标准序 · 大小/修改时间=降序
             Menu {

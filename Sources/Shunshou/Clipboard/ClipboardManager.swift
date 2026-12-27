@@ -23,6 +23,8 @@ struct ClipEntry: Identifiable {
     let filePaths: [String]?   // files 条目路径列表
     let date: Date
     let appName: String?       // 来源 app（复制时的前台应用名）
+    var truncated = false      // 文本超 1MB 被截断（阶段3#12，行 UI 标「已截断」）
+    var imageDataIsTIFF = false // image 数据实际是 TIFF（PNG 转换失败兜底，写回按 TIFF 标类型，阶段3#15）
 
     /// 内容指纹（去重键）：图片哈希 Data、文字/文件比字符串
     var contentKey: String {
@@ -58,6 +60,7 @@ final class ClipboardManager: ObservableObject {
 
     static let maxEntries = 200      // 总条目上限
     static let maxImageEntries = 8   // 图片条目上限（内存红线，见头注释）
+    static let maxTextBytes = 1_000_000  // 单条文本 1MB 上限（阶段3#12：整文件复制不再撑爆内存历史）
 
     // nspasteboard.org 约定的忽略标记（Maccy 同款清单）
     private let ignoredMarkers: Set<String> = [
@@ -113,6 +116,7 @@ final class ClipboardManager: ObservableObject {
 
         var text: String?
         var imageData: Data?
+        var imageIsTIFF = false
         var files: [String] = []
         for item in items {
             if let s = item.string(forType: .string),
@@ -122,7 +126,9 @@ final class ClipboardManager: ObservableObject {
             // 有文字就优先文字条目（网页复制常同时带 string+图片，记 string 更有用）
             if text == nil, imageData == nil,
                let d = item.data(forType: .png) ?? item.data(forType: .tiff) {
-                imageData = normalizeImage(d)
+                let (normalized, isTIFF) = Self.normalizeImage(d)
+                imageData = normalized
+                imageIsTIFF = isTIFF
             }
             if let u = item.string(forType: .fileURL),
                let path = URL(string: u)?.path, !path.isEmpty {
@@ -131,16 +137,19 @@ final class ClipboardManager: ObservableObject {
         }
 
         let app = NSWorkspace.shared.frontmostApplication?.localizedName
+        // 敏感检测（阶段3#13）：私钥/token 模式命中或来自终端 → 整条跳过（设置页可关）
+        if let text, looksSensitive(text, from: app) { return }
         let entry: ClipEntry
         if !files.isEmpty {
             entry = ClipEntry(kind: .files, text: nil, imageData: nil,
                               filePaths: files, date: Date(), appName: app)
         } else if let imageData {
             entry = ClipEntry(kind: .image, text: nil, imageData: imageData,
-                              filePaths: nil, date: Date(), appName: app)
+                              filePaths: nil, date: Date(), appName: app, imageDataIsTIFF: imageIsTIFF)
         } else if let text {
-            entry = ClipEntry(kind: .text, text: text, imageData: nil,
-                              filePaths: nil, date: Date(), appName: app)
+            let (clampedText, didCut) = Self.clamped(text)
+            entry = ClipEntry(kind: .text, text: clampedText, imageData: nil,
+                              filePaths: nil, date: Date(), appName: app, truncated: didCut)
         } else {
             return
         }
@@ -148,10 +157,48 @@ final class ClipboardManager: ObservableObject {
         insert(entry)
     }
 
-    /// tiff（无压缩位图）统一转 png 再存；转换失败原样返回（总比丢条目强）
-    private func normalizeImage(_ data: Data) -> Data? {
-        guard let rep = NSBitmapImageRep(data: data) else { return data }
-        return rep.representation(using: .png, properties: [:]) ?? data
+    /// tiff（无压缩位图）统一转 png 再存；转换失败原样保留并标记 isTIFF
+    /// （写回时按真实格式标类型——PNG 字节标 .tiff 类型 = 读方解析失败，阶段3#15）
+    private static func normalizeImage(_ data: Data) -> (Data, Bool) {
+        guard let rep = NSBitmapImageRep(data: data),
+              let png = rep.representation(using: .png, properties: [:]) else {
+            return (data, true)
+        }
+        return (png, false)
+    }
+
+    /// 单条文本超限截断（阶段3#12）：字节预算内按 UTF-8 字符边界裁齐（不劈烂多字节字符）
+    private static func clamped(_ s: String) -> (String, Bool) {
+        guard s.utf8.count > maxTextBytes else { return (s, false) }
+        var b = s.utf8.prefix(maxTextBytes)
+        while let last = b.last, last & 0xC0 == 0x80 { b.removeLast() }   // 退掉被劈字符的 continuation 字节
+        if let last = b.last, last >= 0xC0 { b.removeLast() }             // 剩下的 leading byte 也是被劈字符的头
+        return (String(decoding: b, as: UTF8.self) + "\n…（已截断）", true)
+    }
+
+    // ── 敏感内容检测（阶段3#13）──
+    // 误杀代价=条目缺失（可接受，重复制即可）；漏杀代价=secret 留在内存历史（不可接受）
+    // → 模式清单保守从紧，只收高置信签名，不做宽泛模糊匹配。
+    private static let sensitivePatterns: [NSRegularExpression] = {
+        let pats = [
+            "-----BEGIN [A-Z ]*PRIVATE KEY-----",     // 私钥（RSA/EC/OPENSSH/PGP/DSA）
+            "-----BEGIN CERTIFICATE-----",            // 证书
+            "AKIA[0-9A-Z]{16}",                       // AWS AccessKey ID
+            "\\bgh[pousr]_[A-Za-z0-9]{20,}",          // GitHub token（ghp_/gho_/ghu_/ghs_/ghr_）
+            "github_pat_[A-Za-z0-9_]{20,}",           // GitHub fine-grained token
+            "\\bsk-[A-Za-z0-9]{20,}",                 // OpenAI 风格 key
+            "\\bxox[baprs]-[A-Za-z0-9-]{10,}",        // Slack token
+        ]
+        return pats.compactMap { try? NSRegularExpression(pattern: $0) }
+    }()
+    /// 终端复制整条跳过：命令行里常带 export TOKEN=…、curl -H "Authorization: …"（Maccy 无此策略，顺手加严）
+    private static let sensitiveSources: Set<String> = ["Terminal", "iTerm2", "Warp"]
+
+    private func looksSensitive(_ text: String, from app: String?) -> Bool {
+        guard ConfigStore.shared.clipboardSensitiveFilterOn else { return false }
+        if let app, Self.sensitiveSources.contains(app) { return true }
+        let range = NSRange(text.startIndex..., in: text)
+        return Self.sensitivePatterns.contains { $0.firstMatch(in: text, range: range) != nil }
     }
 
     /// 入列：内容相同=浮顶+刷新时间（从历史复制回后自然置顶，Maccy 同款语义）
@@ -186,7 +233,8 @@ final class ClipboardManager: ObservableObject {
             pasteboard.setString(e.text ?? "", forType: .string)
         case .image:
             if let d = e.imageData {
-                pasteboard.setData(d, forType: .png)
+                // 按真实格式标类型（阶段3#15）：TIFF 兜底条目标 .tiff，PNG 条目标 .png
+                pasteboard.setData(d, forType: e.imageDataIsTIFF ? .tiff : .png)
             }
         case .files:
             let urls = (e.filePaths ?? []).compactMap { URL(fileURLWithPath: $0) as NSURL }
@@ -429,6 +477,9 @@ struct ClipboardHistoryView: View {
                 HStack(spacing: 6) {
                     if let app = e.appName {
                         Text(app).foregroundStyle(.white.opacity(0.35))
+                    }
+                    if e.truncated {
+                        Text("已截断").foregroundStyle(.orange.opacity(0.75))
                     }
                     Text(Self.relFmt.localizedString(for: e.date, relativeTo: Date()))
                         .foregroundStyle(.white.opacity(0.3))

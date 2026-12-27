@@ -7,6 +7,9 @@ import CoreGraphics
 final class DragTap {
     private var port: CFMachPort?
     private var source: CFRunLoopSource?
+    private var healthTimer: Timer?
+    private var axObserver: NSObjectProtocol?
+    private var lastCreateFailed = false
     private let onDown: () -> Void
     private let onUp: () -> Void
 
@@ -36,19 +39,68 @@ final class DragTap {
                                         eventsOfInterest: CGEventMask(mask),
                                         callback: callback,
                                         userInfo: Unmanaged.passUnretained(self).toOpaque()) else {
-            NSLog("[shunshou] 事件 tap 创建失败（检查辅助功能权限）")
+            if !lastCreateFailed {
+                lastCreateFailed = true
+                Log.w("事件 tap 创建失败（辅助功能未授权？），已挂自愈，授权后自动补建")
+            }
+            armWatchdogs()
             return
         }
+        if lastCreateFailed { Log.i("事件 tap 补建成功（辅助功能已授权）") }
+        lastCreateFailed = false
         port = p
         source = CFMachPortCreateRunLoopSource(kCFAllocatorDefault, p, 0)
         CFRunLoopAddSource(CFRunLoopGetMain(), source, .commonModes)
         CGEvent.tapEnable(tap: p, enable: true)
+        armWatchdogs()
     }
 
-    func stop() {
+    /// 自愈双保险：① tapDisabledByTimeout 通知只在事件派发时才可能到达，tap 被禁后
+    /// 系统可能不再派发 → 通知自愈不可靠，必须 3s 外部轮询兜底；
+    /// ② 用户在系统设置撤销/重授辅助功能 → 旧 port 静默失效，听授权表变化通知强制重建。
+    private func armWatchdogs() {
+        if healthTimer == nil {
+            healthTimer = Timer.scheduledTimer(withTimeInterval: 3, repeats: true) { [weak self] _ in
+                self?.healthCheck()
+            }
+        }
+        if axObserver == nil {
+            axObserver = DistributedNotificationCenter.default().addObserver(
+                forName: .init("com.apple.accessibility.api"), object: nil, queue: nil
+            ) { [weak self] _ in
+                DispatchQueue.main.async { self?.rebuild() }
+            }
+        }
+    }
+
+    private func healthCheck() {
+        guard let p = port else {
+            start()   // 未授权期静默重试；授权翻转后自动补建
+            return
+        }
+        if !CFMachPortIsValid(p) { rebuild(); return }
+        if !CGEvent.tapIsEnabled(tap: p) {
+            CGEvent.tapEnable(tap: p, enable: true)
+            Log.i("事件 tap 被系统禁用，已重新启用")
+        }
+    }
+
+    /// 权限转换点强制重建：旧 port 在授权翻转后不可信，拆干净再建（未授权则留空等下轮）
+    private func rebuild() {
+        teardownPort()
+        start()
+    }
+
+    private func teardownPort() {
         if let p = port { CFMachPortInvalidate(p) }
         if let s = source { CFRunLoopRemoveSource(CFRunLoopGetMain(), s, .commonModes) }
         port = nil; source = nil
+    }
+
+    func stop() {
+        teardownPort()
+        healthTimer?.invalidate(); healthTimer = nil
+        if let o = axObserver { DistributedNotificationCenter.default().removeObserver(o); axObserver = nil }
     }
 }
 
@@ -58,6 +110,9 @@ final class DragTap {
 final class ScrollTap {
     private var port: CFMachPort?
     private var source: CFRunLoopSource?
+    private var healthTimer: Timer?
+    private var axObserver: NSObjectProtocol?
+    private var lastCreateFailed = false
     private let onScroll: () -> Void
 
     init(onScroll: @escaping () -> Void) {
@@ -82,18 +137,64 @@ final class ScrollTap {
                                         eventsOfInterest: CGEventMask(mask),
                                         callback: callback,
                                         userInfo: Unmanaged.passUnretained(self).toOpaque()) else {
-            NSLog("[shunshou] 滚轮 tap 创建失败（检查辅助功能权限）")
+            if !lastCreateFailed {
+                lastCreateFailed = true
+                Log.w("滚轮 tap 创建失败（辅助功能未授权？），已挂自愈，授权后自动补建")
+            }
+            armWatchdogs()
             return
         }
+        if lastCreateFailed { Log.i("滚轮 tap 补建成功（辅助功能已授权）") }
+        lastCreateFailed = false
         port = p
         source = CFMachPortCreateRunLoopSource(kCFAllocatorDefault, p, 0)
         CFRunLoopAddSource(CFRunLoopGetMain(), source, .commonModes)
         CGEvent.tapEnable(tap: p, enable: true)
+        armWatchdogs()
     }
 
-    func stop() {
+    /// 自愈双保险（DragTap 同款，注释见那边）
+    private func armWatchdogs() {
+        if healthTimer == nil {
+            healthTimer = Timer.scheduledTimer(withTimeInterval: 3, repeats: true) { [weak self] _ in
+                self?.healthCheck()
+            }
+        }
+        if axObserver == nil {
+            axObserver = DistributedNotificationCenter.default().addObserver(
+                forName: .init("com.apple.accessibility.api"), object: nil, queue: nil
+            ) { [weak self] _ in
+                DispatchQueue.main.async { self?.rebuild() }
+            }
+        }
+    }
+
+    private func healthCheck() {
+        guard let p = port else {
+            start()
+            return
+        }
+        if !CFMachPortIsValid(p) { rebuild(); return }
+        if !CGEvent.tapIsEnabled(tap: p) {
+            CGEvent.tapEnable(tap: p, enable: true)
+            Log.i("滚轮 tap 被系统禁用，已重新启用")
+        }
+    }
+
+    private func rebuild() {
+        teardownPort()
+        start()
+    }
+
+    private func teardownPort() {
         if let p = port { CFMachPortInvalidate(p) }
         if let s = source { CFRunLoopRemoveSource(CFRunLoopGetMain(), s, .commonModes) }
         port = nil; source = nil
+    }
+
+    func stop() {
+        teardownPort()
+        healthTimer?.invalidate(); healthTimer = nil
+        if let o = axObserver { DistributedNotificationCenter.default().removeObserver(o); axObserver = nil }
     }
 }

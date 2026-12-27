@@ -84,9 +84,9 @@ final class ModelDownloader: NSObject, ObservableObject {
 
     // MARK: 路径
 
-    static func modelsRoot() -> String { ConfigStore.shared.voiceModelDirPath }
+    nonisolated static func modelsRoot() -> String { ConfigStore.shared.voiceModelDirPath }
 
-    static func modelDir(_ a: Asset) -> String {
+    nonisolated static func modelDir(_ a: Asset) -> String {
         modelsRoot() + "/" + a.subDir
     }
 
@@ -99,8 +99,8 @@ final class ModelDownloader: NSObject, ObservableObject {
         let p = modelDir(.asr) + "/tokens.txt"
         return FileManager.default.fileExists(atPath: p) ? p : nil
     }
-    /// 标点模型文件路径（可选）
-    static var punctModelPath: String? {
+    /// 标点模型文件路径（可选）。nonisolated：纯路径计算（FileManager 只读检查），后台加载闭包直接取
+    nonisolated static var punctModelPath: String? {
         let p = modelDir(.punct) + "/model.onnx"
         return FileManager.default.fileExists(atPath: p) ? p : nil
     }
@@ -209,7 +209,11 @@ final class ModelDownloader: NSObject, ObservableObject {
         try? fm.createDirectory(atPath: work, withIntermediateDirectories: true)
         // tar xjf 解压（临时包挪进 work 里解，macOS 自带 bsdtar 处理 bz2）
         let localArchive = work + "/pkg.tar.bz2"
-        try? fm.moveItem(at: tmp, to: URL(fileURLWithPath: localArchive))
+        do {
+            try fm.moveItem(at: tmp, to: URL(fileURLWithPath: localArchive))
+        } catch {
+            return "挪包失败：\(error.localizedDescription)"
+        }
         let p = Process()
         p.executableURL = URL(fileURLWithPath: "/usr/bin/tar")
         p.arguments = ["-xjf", localArchive, "-C", work]
@@ -223,13 +227,47 @@ final class ModelDownloader: NSObject, ObservableObject {
         guard p.terminationStatus == 0 else {
             return "解压失败（tar 退出码 \(p.terminationStatus)）"
         }
+        // 两阶段落位（阶段3#5 修先删后移血案：旧代码 try? removeItem 删旧模型后再
+        // try? moveItem，失败被吞 → 模型没了还报成功）。第一阶段全部暂存 .new，
+        // 任何失败即中止且旧模型分毫未动；第二阶段同目录换名交接，单文件可回滚。
+        // 同目录 rename 极少失败（磁盘满已在第一阶段被拦），中途失败会留下部分
+        // 新旧混合 → 报错 + phases=.failed，用户重下即全量重来。
+        var staged: [(dest: String, found: String)] = []
         for (inner, dest) in a.keepFiles {
             let found = fm.enumerator(atPath: work)?.compactMap { $0 as? String }
                 .last { ($0 as NSString).lastPathComponent == inner }
-            guard let found else { return "包里没找到 \(inner)" }
-            let destPath = dir + "/" + dest
-            try? fm.removeItem(atPath: destPath)
-            try? fm.moveItem(atPath: work + "/" + found, toPath: destPath)
+            guard let found else {
+                for s in staged { try? fm.removeItem(atPath: dir + "/" + s.dest + ".new") }
+                return "包里没找到 \(inner)"
+            }
+            let newTmp = dir + "/" + dest + ".new"
+            try? fm.removeItem(atPath: newTmp)
+            do {
+                try fm.moveItem(atPath: work + "/" + found, toPath: newTmp)
+            } catch {
+                for s in staged { try? fm.removeItem(atPath: dir + "/" + s.dest + ".new") }
+                return "暂存 \(dest) 失败：\(error.localizedDescription)（旧模型未动）"
+            }
+            staged.append((dest, found))
+        }
+        for s in staged {
+            let destPath = dir + "/" + s.dest
+            let newTmp = destPath + ".new"
+            let oldTmp = destPath + ".old"
+            do {
+                try? fm.removeItem(atPath: oldTmp)
+                if fm.fileExists(atPath: destPath) {
+                    try fm.moveItem(atPath: destPath, toPath: oldTmp)
+                }
+                try fm.moveItem(atPath: newTmp, toPath: destPath)
+                try? fm.removeItem(atPath: oldTmp)
+            } catch {
+                if !fm.fileExists(atPath: destPath), fm.fileExists(atPath: oldTmp) {
+                    try? fm.moveItem(atPath: oldTmp, toPath: destPath)   // 回滚保旧
+                }
+                try? fm.removeItem(atPath: newTmp)
+                return "落位 \(s.dest) 失败：\(error.localizedDescription)（旧文件已保留，可重试下载）"
+            }
         }
         try? fm.removeItem(atPath: work)   // 成功路径顺手清；失败路径留给 finishExtract 清
         return nil

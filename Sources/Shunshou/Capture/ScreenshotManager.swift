@@ -50,7 +50,10 @@ final class ScreenshotManager: ObservableObject {
     private func captureAndAnnotate(appKitRect: NSRect) {
         Task { @MainActor in
             guard let image = await Self.captureImage(appKitRect: appKitRect) else {
-                NSLog("[shunshou] 截屏失败（权限或区域异常）"); return
+                // 失败有声反馈（阶段6）：权限被系统设置回收/区域异常时按热键有感知，不再静默
+                SoundFX.play("Basso")
+                Log.e("截屏失败（屏幕录制权限被回收或区域异常）")
+                return
             }
             // 定住编辑：不弹窗，截图贴回原位直接标注（Snipaste 手感）
             FreezeEditor.shared.show(shot: image, appKitRect: appKitRect)
@@ -76,20 +79,28 @@ final class ScreenshotManager: ObservableObject {
               let display = content.displays.first(where: { $0.frame.intersects(cgRect) })
                 ?? content.displays.first else { return nil }
         let filter = SCContentFilter(display: display, excludingWindows: [])
-        // 真实缩放 = 显示器物理像素宽 ÷ 点宽。旧写法 NSScreen.frame == SCDisplay.frame 因两套
-        // 坐标系 y 原点不同（AppKit 左下原点 vs CG 左上原点）副屏永远匹配不上而误走默认 2 倍：
-        // 非 Retina 副屏截出 2 倍插值糊图，Vision 提字大面积失败（20261121 诊断实证：同屏
-        // 1x=172 行全对 / 2x=72 行乱码）
+        // 真实缩放 = 显示模式物理像素宽 ÷ 模式点宽。两个历史坑都在这：
+        // ① 20261121 修复前用 NSScreen.frame==SCDisplay.frame 匹配，因两套坐标系 y 原点
+        //    不同副屏永远匹配不上而误走默认 2 倍：非 Retina 副屏截出 2 倍插值糊图
+        // ② 20261121 修复改用 CGDisplayPixelsWide——但它返回的是【点宽】不是物理像素！
+        //    （20261224 本机实测：Retina 内置屏 CGDisplayPixelsWide=1710 == bounds 宽，
+        //    真实物理像素是 mode.pixelWidth=3420）→ 所有屏 scale 恒 1.0，Retina 截图
+        //    全部捕成 1x 数据贴回 2x 屏 = 用户报告的「框选确认后图片突然变糊」根因。
+        // 物理像素必须走 display mode：pixelWidth/width 实测 3420/1710=2.0 正确，
+        // 非 Retina 外接屏天然返回 1.0，无需按屏区分。
         let scale: CGFloat = {
-            let px = CGDisplayPixelsWide(display.displayID)
-            return (px > 0 && display.frame.width > 0) ? CGFloat(px) / display.frame.width : 2
+            guard let mode = CGDisplayCopyDisplayMode(display.displayID),
+                  mode.width > 0, mode.pixelWidth > 0 else { return 2 }
+            return CGFloat(mode.pixelWidth) / CGFloat(mode.width)
         }()
         let config = SCStreamConfiguration()
         config.sourceRect = CGRect(x: cgRect.minX - display.frame.minX,
                                    y: cgRect.minY - display.frame.minY,
                                    width: cgRect.width, height: cgRect.height)
-        config.width = max(1, Int(cgRect.width * scale))
-        config.height = max(1, Int(cgRect.height * scale))
+        // rounded 不截断（阶段4）：Int() 截断会让 pixel/sourceRect 比例偏离 scale，
+        // SCK 内部被迫重采样（亚像素模糊）；rounded 保证比例与原生 scale 一致
+        config.width = max(1, Int((cgRect.width * scale).rounded()))
+        config.height = max(1, Int((cgRect.height * scale).rounded()))
         config.showsCursor = false
         config.captureResolution = .best
         guard let cg = try? await SCScreenshotManager.captureImage(contentFilter: filter,
